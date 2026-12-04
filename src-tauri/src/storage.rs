@@ -3,6 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, Utc};
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sound_monitor::measurement::{FrequencyWeighting, Measurement, TimeWeighting};
 use sound_monitor::session::{Marker, Session, SessionDevice, SESSION_FORMAT_VERSION};
 
+use crate::settings::AppSettings;
 use crate::statistics::{
     aggregate_sessions, calculate_statistics, ComparisonSeries, MeasurementStatistics,
     SessionAccumulator,
@@ -17,13 +19,13 @@ use crate::statistics::{
 
 const STORAGE_FLUSH_SAMPLES: usize = 5;
 const SUMMARY_CACHE_FILE: &str = "summary.json";
-const SUMMARY_CACHE_VERSION: u32 = 3;
+const SUMMARY_CACHE_VERSION: u32 = 4;
 const SOFTWARE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const UNKNOWN_SOFTWARE_VERSION: &str = "unknown";
 const MEASUREMENT_CSV_HEADER: &[u8] =
     b"timestamp,deviceId,levelDb,minimumDb,maximumDb,sampleCount,weighting,response,raw,softwareVersion\n";
 pub const STATISTICS_SEMANTICS: &str =
-    "whole-session-v3: energy-time-integral; red>=90dB; per-device; gap<=2s";
+    "whole-session-v3: energy-time-integral; configurable red threshold; per-device; gap<=2s";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +58,7 @@ pub struct SessionSummary {
     pub typical_low_db: Option<f32>,
     pub typical_high_db: Option<f32>,
     pub observed_seconds: f64,
+    pub red_zone_threshold_db: u8,
     pub red_zone_seconds: f64,
     pub red_zone_percent: f64,
     pub weightings: Vec<String>,
@@ -175,6 +178,7 @@ pub struct LiveStatistics {
 pub struct SessionStore {
     root: PathBuf,
     active: Arc<Mutex<Option<ActiveSession>>>,
+    red_zone_db: Arc<AtomicU8>,
 }
 
 impl SessionStore {
@@ -186,15 +190,36 @@ impl SessionStore {
         Ok(active.is_some())
     }
 
-    pub fn new(root: PathBuf) -> Result<Self, String> {
+    pub fn new(root: PathBuf, red_zone_db: u8) -> Result<Self, String> {
         fs::create_dir_all(&root)
             .map_err(|error| format!("Kunne ikke oprette sessionsmappe: {error}"))?;
-        migrate_logs(&root)?;
-        recover_interrupted_sessions(&root)?;
+        migrate_logs(&root, red_zone_db)?;
+        recover_interrupted_sessions(&root, red_zone_db)?;
         Ok(Self {
             root,
             active: Arc::new(Mutex::new(None)),
+            red_zone_db: Arc::new(AtomicU8::new(red_zone_db)),
         })
+    }
+
+    fn red_zone_db(&self) -> u8 {
+        self.red_zone_db.load(Ordering::Relaxed)
+    }
+
+    pub fn save_settings(&self, settings: AppSettings) -> Result<AppSettings, String> {
+        let active = self.active.lock().map_err(|_| "Sessionslageret er låst.")?;
+        let red_zone_db = settings.sound_levels.maximum_db;
+        if active.is_some() && red_zone_db != self.red_zone_db() {
+            return Err(if settings.language == "en" {
+                "Stop the recording before changing the red sound limit."
+            } else {
+                "Stop optagelsen, før du ændrer den røde lydgrænse."
+            }
+            .into());
+        }
+        settings.persist()?;
+        self.red_zone_db.store(red_zone_db, Ordering::Relaxed);
+        Ok(settings)
     }
 
     pub fn active_statistics(&self) -> Result<Option<LiveStatistics>, String> {
@@ -256,7 +281,7 @@ impl SessionStore {
             directory,
             session: session.clone(),
             writers: HashMap::new(),
-            statistics: SessionAccumulator::default(),
+            statistics: SessionAccumulator::new(self.red_zone_db()),
         });
         Ok(session)
     }
@@ -288,7 +313,7 @@ impl SessionStore {
         active.session.ended = Some(ended);
         active.session.interrupted = interrupted;
         write_session_metadata(&active.directory, &active.session)?;
-        let _ = refresh_summary_cache(&active.directory, &active.session);
+        let _ = refresh_summary_cache(&active.directory, &active.session, self.red_zone_db());
         let session = active.session.clone();
         *guard = None;
         Ok(Some(session))
@@ -390,13 +415,14 @@ impl SessionStore {
     }
 
     pub fn list(&self, include_hidden: bool) -> Result<Vec<SessionSummary>, String> {
+        let red_zone_db = self.red_zone_db();
         let mut summaries = Vec::new();
         for directory in session_directories(&self.root)? {
             let session = read_session_metadata(&directory)?;
             if session.hidden && !include_hidden {
                 continue;
             }
-            summaries.push(summary_for_session(&directory, &session)?);
+            summaries.push(summary_for_session(&directory, &session, red_zone_db)?);
         }
         summaries.sort_by(|left, right| right.started.cmp(&left.started));
         Ok(summaries)
@@ -407,9 +433,10 @@ impl SessionStore {
             .into_iter()
             .find(|directory| directory.file_name().and_then(|name| name.to_str()) == Some(id))
             .ok_or_else(|| format!("Sessionen blev ikke fundet: {id}"))?;
+        let session = read_session_metadata(&directory)?;
         Ok(SessionDetail {
-            summary: summary_for_session(&directory, &read_session_metadata(&directory)?)?,
-            session: read_session_metadata(&directory)?,
+            summary: summary_for_session(&directory, &session, self.red_zone_db())?,
+            session,
             measurements: read_measurements(&directory)?,
         })
     }
@@ -447,7 +474,7 @@ impl SessionStore {
         let mut session = read_session_metadata(&directory)?;
         session.hidden = hidden;
         write_session_metadata(&directory, &session)?;
-        let _ = refresh_summary_cache(&directory, &session);
+        let _ = refresh_summary_cache(&directory, &session, self.red_zone_db());
         Ok(session)
     }
 
@@ -530,11 +557,12 @@ impl SessionStore {
         let sessions = self.export_sessions(ids)?;
         let mut writer = csv_writer(path)?;
         writer
-            .write_all(b"sessionId,sessionTitle,eventDate,eventType,engineer,started,ended,durationSeconds,observedSeconds,sampleCount,deviceCount,minimumDb,leqDb,typicalLowDb,typicalHighDb,maximumDb,redZoneSeconds,redZonePercent,weightings,responses,softwareVersion\n")
+            .write_all(b"sessionId,sessionTitle,eventDate,eventType,engineer,started,ended,durationSeconds,observedSeconds,sampleCount,deviceCount,minimumDb,leqDb,typicalLowDb,typicalHighDb,maximumDb,redZoneSeconds,redZonePercent,weightings,responses,softwareVersion,redZoneThresholdDb\n")
             .map_err(|error| format!("Kunne ikke skrive CSV-headeren: {error}"))?;
 
+        let red_zone_db = self.red_zone_db();
         for (directory, session) in &sessions {
-            let summary = summary_for_session(directory, session)?;
+            let summary = summary_for_session(directory, session, red_zone_db)?;
             let duration = session
                 .ended
                 .map(|ended| {
@@ -547,7 +575,7 @@ impl SessionStore {
                 .unwrap_or_default();
             writeln!(
                 writer,
-                "{},{},{},{},{},{},{},{:.3},{:.3},{},{},{},{},{},{},{},{:.3},{:.3},{},{},{}",
+                "{},{},{},{},{},{},{},{:.3},{:.3},{},{},{},{},{},{},{},{:.3},{:.3},{},{},{},{}",
                 csv_field(&summary.id),
                 csv_field(&summary.title),
                 summary.event_date,
@@ -584,6 +612,7 @@ impl SessionStore {
                         .as_deref()
                         .unwrap_or(UNKNOWN_SOFTWARE_VERSION)
                 ),
+                summary.red_zone_threshold_db,
             )
             .map_err(|error| format!("Kunne ikke skrive statistikeksporten: {error}"))?;
         }
@@ -765,7 +794,7 @@ fn write_session_metadata(directory: &Path, session: &Session) -> Result<(), Str
     crate::backend::atomic_write(&directory.join("session.json"), &payload)
 }
 
-fn migrate_logs(root: &Path) -> Result<usize, String> {
+fn migrate_logs(root: &Path, red_zone_db: u8) -> Result<usize, String> {
     // Preserve every legacy measurement file before changing any original CSV.
     // Mirror the year/session layout beneath Sessions/backups so files remain
     // easy to associate with their source session.
@@ -781,10 +810,13 @@ fn migrate_logs(root: &Path) -> Result<usize, String> {
     for directory in session_directories(root)? {
         let mut session = read_session_metadata(&directory)?;
         let paths = measurement_csv_paths(&directory)?;
-        let needs_statistics_migration = !session
-            .statistics_semantics
-            .as_deref()
-            .is_some_and(|semantics| semantics.starts_with(STATISTICS_SEMANTICS));
+        let needs_statistics_migration =
+            !session
+                .statistics_semantics
+                .as_deref()
+                .is_some_and(|semantics| {
+                    semantics.starts_with("whole-session-v3: energy-time-integral;")
+                });
         let needs_csv_migration = paths
             .iter()
             .map(|path| measurement_csv_has_software_versions(path))
@@ -840,7 +872,7 @@ fn migrate_logs(root: &Path) -> Result<usize, String> {
         }
 
         if needs_statistics_migration {
-            write_summary_cache(&directory, &summarize(&session, &measurements))?;
+            write_summary_cache(&directory, &summarize(&session, &measurements, red_zone_db))?;
             session.statistics_semantics = Some(semantics);
         }
         session.format_version = SESSION_FORMAT_VERSION;
@@ -919,7 +951,7 @@ fn measurement_csv_has_software_versions(path: &Path) -> Result<bool, String> {
     Ok(header.trim_end() == expected_header)
 }
 
-fn recover_interrupted_sessions(root: &Path) -> Result<usize, String> {
+fn recover_interrupted_sessions(root: &Path, red_zone_db: u8) -> Result<usize, String> {
     let mut recovered = 0;
     for directory in session_directories(root)? {
         let mut session = read_session_metadata(&directory)?;
@@ -944,7 +976,7 @@ fn recover_interrupted_sessions(root: &Path) -> Result<usize, String> {
         session.ended = Some(ended);
         session.interrupted = true;
         write_session_metadata(&directory, &session)?;
-        let _ = refresh_summary_cache(&directory, &session);
+        let _ = refresh_summary_cache(&directory, &session, red_zone_db);
         recovered += 1;
     }
     Ok(recovered)
@@ -1122,25 +1154,34 @@ fn parse_transition_measurement_line(line: &str) -> Result<Option<StoredMeasurem
     Ok(Some(point))
 }
 
-fn summary_for_session(directory: &Path, session: &Session) -> Result<SessionSummary, String> {
+fn summary_for_session(
+    directory: &Path,
+    session: &Session,
+    red_zone_db: u8,
+) -> Result<SessionSummary, String> {
     if let Ok(payload) = fs::read(directory.join(SUMMARY_CACHE_FILE)) {
         if let Ok(cached) = serde_json::from_slice::<CachedSummary>(&payload) {
             if cached.cache_version == SUMMARY_CACHE_VERSION
+                && cached.summary.red_zone_threshold_db == red_zone_db
                 && summary_matches_session(&cached.summary, session)
             {
                 return Ok(cached.summary);
             }
         }
     }
-    let summary = summarize(session, &read_measurements(directory)?);
+    let summary = summarize(session, &read_measurements(directory)?, red_zone_db);
     if session.ended.is_some() {
         let _ = write_summary_cache(directory, &summary);
     }
     Ok(summary)
 }
 
-fn refresh_summary_cache(directory: &Path, session: &Session) -> Result<(), String> {
-    let summary = summarize(session, &read_measurements(directory)?);
+fn refresh_summary_cache(
+    directory: &Path,
+    session: &Session,
+    red_zone_db: u8,
+) -> Result<(), String> {
+    let summary = summarize(session, &read_measurements(directory)?, red_zone_db);
     write_summary_cache(directory, &summary)
 }
 
@@ -1166,13 +1207,17 @@ fn summary_matches_session(summary: &SessionSummary, session: &Session) -> bool 
         && summary.device_count == session.devices.len()
 }
 
-fn summarize(session: &Session, measurements: &[StoredMeasurement]) -> SessionSummary {
+fn summarize(
+    session: &Session,
+    measurements: &[StoredMeasurement],
+    red_zone_db: u8,
+) -> SessionSummary {
     let average_db = if measurements.is_empty() {
         None
     } else {
         Some(measurements.iter().map(|m| m.level_db).sum::<f32>() / measurements.len() as f32)
     };
-    let statistics = calculate_statistics(measurements);
+    let statistics = calculate_statistics(measurements, red_zone_db);
     let mut weightings: Vec<_> = session
         .devices
         .iter()
@@ -1224,6 +1269,7 @@ fn summarize(session: &Session, measurements: &[StoredMeasurement]) -> SessionSu
         typical_low_db: statistics.typical_low_db,
         typical_high_db: statistics.typical_high_db,
         observed_seconds: statistics.observed_seconds,
+        red_zone_threshold_db: red_zone_db,
         red_zone_seconds: statistics.red_zone_seconds,
         red_zone_percent: statistics.red_zone_percent(),
         weightings,
@@ -1318,7 +1364,7 @@ mod tests {
         rows: &str,
     ) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path().into()).unwrap();
+        let store = SessionStore::new(dir.path().into(), 90).unwrap();
         let mut session = store
             .start(StartSessionRequest {
                 title: "Migration".into(),
@@ -1345,7 +1391,7 @@ mod tests {
     fn migrates_raw_logs_and_is_byte_and_mtime_idempotent() {
         let (root, directory) = migration_fixture(1, "2026-09-27T10:00:00+02:00",
             "timestamp,deviceId,levelDb,weighting,response,raw\n2026-09-27T08:00:00Z,test,80,A,Fast,N:80\n2026-09-27T08:00:01Z,test,100,A,Fast,N:100\n2026-09-27T08:00:02Z,test,100,A,Fast,N:100\n");
-        assert_eq!(super::migrate_logs(root.path()).unwrap(), 1);
+        assert_eq!(super::migrate_logs(root.path(), 90).unwrap(), 1);
         let session = super::read_session_metadata(&directory).unwrap();
         assert_eq!(session.format_version, 4);
         assert_eq!(
@@ -1358,7 +1404,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("legacy-raw"));
-        let stats = super::summary_for_session(&directory, &session).unwrap();
+        let stats = super::summary_for_session(&directory, &session, 90).unwrap();
         assert_eq!(stats.minimum_db, Some(80.0));
         assert_eq!(stats.maximum_db, Some(100.0));
         assert_eq!(stats.red_zone_seconds, 1.5);
@@ -1373,7 +1419,7 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(super::migrate_logs(root.path()).unwrap(), 0);
+        assert_eq!(super::migrate_logs(root.path(), 90).unwrap(), 0);
         for (i, f) in files.iter().enumerate() {
             assert_eq!(fs::read(directory.join(f)).unwrap(), before[i].0);
             assert_eq!(
@@ -1388,7 +1434,7 @@ mod tests {
         let (root, directory) = migration_fixture(2, "2026-08-01T10:00:00+02:00",
             "timestamp,deviceId,levelDb,minimumDb,maximumDb,sampleCount,weighting,response,raw\n# statisticsSemantics: whole-session-v3; interrupted migration\n2026-08-01T08:00:00Z,test,85,70,99,10,A,Fast,N:90\n2026-08-01T08:00:01Z,test,95,82,102,5,A,Fast,N:95\n");
         let csv = fs::read(directory.join("measurements-test.csv")).unwrap();
-        assert_eq!(super::migrate_logs(root.path()).unwrap(), 1);
+        assert_eq!(super::migrate_logs(root.path(), 90).unwrap(), 1);
         let converted = fs::read_to_string(directory.join("measurements-test.csv")).unwrap();
         assert_ne!(csv, converted.as_bytes());
         assert!(converted.contains(",raw,softwareVersion\n"));
@@ -1403,7 +1449,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("approximate"));
-        let stats = super::summary_for_session(&directory, &session).unwrap();
+        let stats = super::summary_for_session(&directory, &session, 90).unwrap();
         assert_eq!(stats.sample_count, 15);
         assert_eq!(stats.minimum_db, Some(70.0));
         assert_eq!(stats.maximum_db, Some(102.0));
@@ -1419,7 +1465,7 @@ mod tests {
             "2026-09-27T22:00:00Z",
             "timestamp,deviceId,levelDb,weighting,response,raw\n",
         );
-        assert_eq!(super::migrate_logs(root.path()).unwrap(), 1);
+        assert_eq!(super::migrate_logs(root.path(), 90).unwrap(), 1);
         let converted_session = super::read_session_metadata(&directory).unwrap();
         assert_eq!(converted_session.format_version, 4);
         let converted_csv = fs::read_to_string(directory.join("measurements-test.csv")).unwrap();
@@ -1433,7 +1479,7 @@ mod tests {
             "timestamp,deviceId,levelDb,weighting,response,raw\ninvalid,row\n",
         );
         let original = fs::read(directory.join("session.json")).unwrap();
-        assert!(super::migrate_logs(root.path()).is_err());
+        assert!(super::migrate_logs(root.path(), 90).is_err());
         assert_eq!(original, fs::read(directory.join("session.json")).unwrap());
         assert!(!fs::read_to_string(directory.join("measurements-test.csv"))
             .unwrap()
@@ -1454,7 +1500,7 @@ mod tests {
             Utc::now().timestamp_nanos_opt().unwrap()
         ));
         let root = container.join("Sessions");
-        let store = SessionStore::new(root.clone()).unwrap();
+        let store = SessionStore::new(root.clone(), 88).unwrap();
         let session = store
             .start(StartSessionRequest {
                 title: "Soundcheck".to_owned(),
@@ -1559,7 +1605,7 @@ mod tests {
             Utc::now().timestamp_nanos_opt().unwrap()
         ));
         let root = container.join("Sessions");
-        let store = SessionStore::new(root.clone()).unwrap();
+        let store = SessionStore::new(root.clone(), 88).unwrap();
         let session = store
             .start(StartSessionRequest {
                 title: "Cached session".to_owned(),
@@ -1589,13 +1635,61 @@ mod tests {
     }
 
     #[test]
+    fn red_limit_applies_to_live_and_archived_statistics() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = super::AppSettings::load(std::path::Path::new(".."), dir.path()).unwrap();
+        let store = SessionStore::new(dir.path().into(), settings.sound_levels.maximum_db).unwrap();
+        let updated = settings
+            .parse_update(
+                &settings
+                    .ini_contents
+                    .replace("maximum_db = 88", "maximum_db = 90"),
+            )
+            .unwrap();
+        let session = store
+            .start(StartSessionRequest {
+                title: "Lydgrænse".into(),
+                event_type: "service".into(),
+                event_date: Local::now().date_naive(),
+                responsible_engineer_name: None,
+                devices: Vec::new(),
+            })
+            .unwrap();
+        let start = Utc::now().with_nanosecond(0).unwrap();
+        store.record(&measurement(start, 86.0)).unwrap();
+        store
+            .record(&measurement(start + Duration::seconds(1), 90.0))
+            .unwrap();
+        assert_eq!(
+            store
+                .active_statistics()
+                .unwrap()
+                .unwrap()
+                .statistics
+                .red_zone_seconds,
+            0.5
+        );
+        assert!(store.save_settings(updated.clone()).is_err());
+        assert_eq!(settings.reload().unwrap().sound_levels.maximum_db, 88);
+        store.stop().unwrap();
+        assert_eq!(store.list(false).unwrap()[0].red_zone_seconds, 0.5);
+
+        store.save_settings(updated).unwrap();
+        assert_eq!(settings.reload().unwrap().sound_levels.maximum_db, 90);
+        let detail = store.load(&session.id).unwrap();
+        assert_eq!(detail.summary.red_zone_threshold_db, 90);
+        assert_eq!(detail.summary.red_zone_seconds, 0.0);
+        assert_eq!(detail.measurements.len(), 2);
+    }
+
+    #[test]
     fn stores_raw_samples_without_losing_intra_second_crossings() {
         let container = std::env::temp_dir().join(format!(
             "sound-monitor-buckets-{}",
             Utc::now().timestamp_nanos_opt().unwrap()
         ));
         let root = container.join("Sessions");
-        let store = SessionStore::new(root).unwrap();
+        let store = SessionStore::new(root, 88).unwrap();
         let session = store
             .start(StartSessionRequest {
                 title: "Bucket test".to_owned(),
@@ -1660,7 +1754,7 @@ mod tests {
         ));
         let root = container.join("Sessions");
         let (session_id, measurement_time) = {
-            let store = SessionStore::new(root.clone()).unwrap();
+            let store = SessionStore::new(root.clone(), 88).unwrap();
             let session = store
                 .start(StartSessionRequest {
                     title: "Interrupted recording".to_owned(),
@@ -1678,7 +1772,7 @@ mod tests {
             (session.id, measurement_time)
         };
 
-        let recovered_store = SessionStore::new(root).unwrap();
+        let recovered_store = SessionStore::new(root, 88).unwrap();
         let recovered = recovered_store.load(&session_id).unwrap().session;
         assert!(recovered.interrupted);
         assert_eq!(
@@ -1700,7 +1794,7 @@ mod tests {
             Utc::now().timestamp_nanos_opt().unwrap()
         ));
         let root = container.join("Sessions");
-        let store = SessionStore::new(root).unwrap();
+        let store = SessionStore::new(root, 88).unwrap();
         let session = store
             .start(StartSessionRequest {
                 title: "Closing app".to_owned(),

@@ -14,19 +14,18 @@ import {
 } from "./bridge";
 import type {
   LiveStatistics, AppSettings, ConnectionStatus, DeviceDescriptor, DeviceEvent, FrequencyWeighting,
-  Marker, Measurement, Session, SessionDetail, SessionSummary, StartTimePoint, TimeWeighting,
+  Marker, Measurement, Session, SessionDetail, SessionSummary, SoundLevels, StartTimePoint, TimeWeighting,
 } from "./types";
 import SetupDialog from "./SetupDialog";
 import StartTimesPanel from "./StartTimesPanel";
 const MeasurementChart = lazy(() => import("./MeasurementChart"));
 const StatisticsView = lazy(() => import("./StatisticsView"));
-import { eventTypeIsActiveOnDate, startTimePoints } from "./setupIni";
+import { defaultSoundLevels, eventTypeIsActiveOnDate, startTimePoints } from "./setupIni";
 import { localeFor, translate, type Language } from "./i18n";
 import { recentMaximum, rollingLeq } from "./liveMetrics";
 import { meterNeedsAttention } from "./meterHealth";
 
 const MAX_CHART_POINTS = 540;
-const RED_ZONE_DB = 90;
 const LATE_START_WINDOW_MS = 30 * 60 * 1_000;
 const UPDATE_CHECK_DELAY_MS = 15_000;
 const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1_000;
@@ -91,28 +90,28 @@ function formatElapsed(seconds: number): string {
   return hours ? `${hours}:${short}` : short;
 }
 
-function levelStatus(level: number | undefined, language: Language) {
+function levelStatus(level: number | undefined, language: Language, soundLevels: SoundLevels) {
   if (level === undefined) return { tone: "idle", label: translate(language, "noMeasurement") };
-  if (level >= 90) return { tone: "danger", label: translate(language, "turnDown") };
-  if (level >= 82) return { tone: "warning", label: translate(language, "watchLevel") };
+  if (level >= soundLevels.maximumDb) return { tone: "danger", label: translate(language, "turnDown") };
+  if (level >= soundLevels.warningDb) return { tone: "warning", label: translate(language, "watchLevel") };
   return { tone: "safe", label: translate(language, "good") };
 }
 
-function Chart({ measurements, markers = [], emptyText, recentPeak, language }: { measurements: Measurement[]; markers?: Marker[]; emptyText: string; recentPeak?: number | null; language: Language }) {
+function Chart({ measurements, markers = [], emptyText, recentPeak, language, soundLevels }: { measurements: Measurement[]; markers?: Marker[]; emptyText: string; recentPeak?: number | null; language: Language; soundLevels: SoundLevels }) {
   return <div className="chart-wrap" aria-label={translate(language, "soundLevelChart")}>
     {measurements.length > 1
-      ? <Suspense fallback={<div className="chart-loading" aria-busy="true" />}><MeasurementChart measurements={measurements} markers={markers} recentPeak={recentPeak} language={language} /></Suspense>
+      ? <Suspense fallback={<div className="chart-loading" aria-busy="true" />}><MeasurementChart measurements={measurements} markers={markers} recentPeak={recentPeak} language={language} soundLevels={soundLevels} /></Suspense>
       : <div className="chart-empty"><Activity size={26} /><span>{emptyText}</span></div>}
   </div>;
 }
 
-function Stats({ statistics, language }: { statistics: Pick<LiveStatistics, "minimumDb" | "maximumDb" | "leqDb" | "sampleCount" | "redZoneSeconds"> | null; language: Language }) {
+function Stats({ statistics, language, redZoneThresholdDb }: { statistics: Pick<LiveStatistics, "minimumDb" | "maximumDb" | "leqDb" | "sampleCount" | "redZoneSeconds"> | null; language: Language; redZoneThresholdDb: number }) {
   return <div className="stats-strip">
     <div><span>{translate(language, "minimum")}</span><strong>{statistics?.minimumDb?.toFixed(1) ?? "--.-"}</strong><small>dB</small></div>
     <div><span>Leq · {language === "da" ? "hele sessionen" : "whole session"}</span><strong>{statistics?.leqDb?.toFixed(1) ?? "--.-"}</strong><small>dB</small></div>
     <div><span>{translate(language, "maximum")}</span><strong>{statistics?.maximumDb?.toFixed(1) ?? "--.-"}</strong><small>dB</small></div>
     <div><span>{translate(language, "samples")}</span><strong>{statistics?.sampleCount ?? 0}</strong><small>{translate(language, "unitsCount")}</small></div>
-    <div className="red-zone-stat"><span>{translate(language, "timeInRed")}</span><strong>{formatElapsed(statistics?.redZoneSeconds ?? 0)}</strong><small>≥ {RED_ZONE_DB} dB</small></div>
+    <div className="red-zone-stat"><span>{translate(language, "timeInRed")}</span><strong>{formatElapsed(statistics?.redZoneSeconds ?? 0)}</strong><small>≥ {redZoneThresholdDb} dB</small></div>
   </div>;
 }
 
@@ -648,6 +647,7 @@ function App() {
   const handleSettingsSaved = (updated: AppSettings) => {
     setSettings(updated);
     document.documentElement.lang = updated.language;
+    if (updated.soundLevels.maximumDb !== settings?.soundLevels.maximumDb) void refreshArchive();
   };
   const changeEventType = (nextType: string) => {
     if (!title.trim() || title.trim() === currentDefaultTitle || title.trim() === defaultTitleRef.current) {
@@ -669,8 +669,12 @@ function App() {
   const shortTermLevel = rollingLeq(measurements, 10);
   const minuteLevel = rollingLeq(measurements, 60);
   const recentPeak = recentMaximum(measurements, 5);
-  const guidanceStatus = levelStatus(shortTermLevel ?? latest?.levelDb, language);
-  const currentReadingStatus = levelStatus(latest?.levelDb, language);
+  const soundLevels = settings?.soundLevels ?? defaultSoundLevels;
+  const archiveSummary = selectedSession && (archive.find((item) => item.id === selectedSession.session.id) ?? selectedSession.summary);
+  const currentReadingStatus = levelStatus(latest?.levelDb, language, soundLevels);
+  const guidanceStatus = currentReadingStatus.tone === "danger"
+    ? currentReadingStatus
+    : levelStatus(shortTermLevel ?? latest?.levelDb, language, soundLevels);
   const connected = connectionStatus === "connected";
   const reconnecting = connectionStatus === "reconnecting";
   const connectionActive = connected || reconnecting;
@@ -683,7 +687,7 @@ function App() {
         <button className={`mode-tab ${mode === "live" ? "active" : ""}`} type="button" onClick={() => setMode("live")}><Activity size={15} /> {translate(language, "live")}</button>
         <button className={`mode-tab ${mode === "archive" ? "active" : ""}`} type="button" onClick={() => void openArchive()}><Archive size={15} /> {translate(language, "archive")}</button>
         <button className={`mode-tab ${mode === "statistics" ? "active" : ""}`} type="button" onClick={() => void openStatistics()}><ChartNoAxesCombined size={15} /> {translate(language, "statistics")}</button>
-        <button className={`mode-tab ${setupOpen ? "active" : ""}`} type="button" onClick={() => setSetupOpen(true)} aria-haspopup="dialog"><Settings size={15} /> Setup</button>
+        <button className={`mode-tab ${setupOpen ? "active" : ""}`} type="button" onClick={() => setSetupOpen(true)} aria-haspopup="dialog"><Settings size={15} /> {language === "da" ? "Indstillinger" : "Settings"}</button>
       </nav>
       <div className="topbar-status">{!isDesktopRuntime() && <span className="preview-label">Preview</span>}<span className={`status-dot ${connectionStatus}`} aria-hidden="true" /><span>{statusLabel}</span><time>{formatClock(clock, language)}</time></div>
     </header>
@@ -721,8 +725,8 @@ function App() {
             <div className={`live-reading ${latest ? currentReadingStatus.tone : "idle"}`}><span className="reading-label">{translate(language, "current")}</span><div className="reading-value"><strong>{latest ? latest.levelDb.toFixed(1) : "--.-"}</strong><span>dB{latest?.weighting ?? weighting}</span></div></div>
           </div>
         </div>
-        <Chart language={language} measurements={measurements} markers={activeSession?.markers} recentPeak={recentPeak} emptyText={reconnecting ? translate(language, "availableAfterReconnect") : connected ? translate(language, "waitingForMeasurements") : translate(language, "connectMeter")} />
-        <Stats language={language} statistics={sessionStatistics} />
+        <Chart language={language} soundLevels={soundLevels} measurements={measurements} markers={activeSession?.markers} recentPeak={recentPeak} emptyText={reconnecting ? translate(language, "availableAfterReconnect") : connected ? translate(language, "waitingForMeasurements") : translate(language, "connectMeter")} />
+        <Stats language={language} statistics={sessionStatistics} redZoneThresholdDb={soundLevels.maximumDb} />
       </section>
 
       <aside className="device-panel">
@@ -743,16 +747,16 @@ function App() {
       </aside>
       <section className="archive-detail">{selectedSession ? <>
         <div className="archive-detail-header"><div><span className="eyebrow">{eventLabels[selectedSession.session.eventType] ?? selectedSession.session.eventType}</span><h1>{selectedSession.session.title}</h1></div><div className="archive-header-actions"><div className="archive-date"><CalendarDays size={15} />{formatDate(selectedSession.session.eventDate, language)}</div>{!selectedSession.session.hidden && <><button className="export-button" type="button" onClick={() => void handleMeasurementExport()} disabled={exportBusy}><Download size={15} /> {translate(language, "measurementData")}</button><button className="icon-button" type="button" onClick={() => void handlePackageExport()} disabled={exportBusy} aria-label={translate(language, "completePackage")} title={translate(language, "completePackage")}><Package size={15} /></button></>}</div></div>
-        <Chart language={language} measurements={selectedSession.measurements} markers={selectedSession.session.markers} emptyText={translate(language, "sessionContainsNoMeasurements")} />
-        <Stats language={language} statistics={selectedSession.summary ?? archive.find((item) => item.id === selectedSession.session.id) ?? null} />
+        <Chart language={language} soundLevels={soundLevels} measurements={selectedSession.measurements} markers={selectedSession.session.markers} emptyText={translate(language, "sessionContainsNoMeasurements")} />
+        <Stats language={language} statistics={archiveSummary ?? null} redZoneThresholdDb={archiveSummary?.redZoneThresholdDb ?? soundLevels.maximumDb} />
       </> : <div className="detail-empty"><FolderOpen size={32} /><h2>{translate(language, "viewSession")}</h2><span>{translate(language, "measurementsAppearHere")}</span></div>}</section>
       <aside className="archive-meta-panel">
         <div className="panel-heading compact"><HardDrive size={17} /><div><span className="eyebrow">{translate(language, "details")}</span><h2>{translate(language, "session")}</h2></div></div>
         {selectedSession ? <><div className="metadata-list"><div><span><Clock3 size={13} /> {translate(language, "duration")}</span><strong>{duration(selectedSession.session.started, selectedSession.session.ended, language)}</strong></div>{selectedSession.session.interrupted && <div className="recovered-session"><span><RefreshCw size={13} /> {translate(language, "status")}</span><strong>{translate(language, "interruptedFull")}</strong></div>}{selectedSession.session.hidden && <div className="hidden-session"><span><EyeOff size={13} /> {translate(language, "status")}</span><strong>{translate(language, "hidden")}</strong></div>}<div><span><Users size={13} /> {translate(language, "audioEngineer")}</span><strong>{selectedSession.session.responsibleEngineerName || translate(language, "notSpecified")}</strong></div><div><span><Cable size={13} /> {translate(language, "devices")}</span><strong>{selectedSession.session.devices.length}</strong></div>{selectedSession.session.devices.map((device) => <div className="device-record" key={device.id}><span>{device.name}</span><strong>dB{device.weighting ?? "?"} · {device.response ?? translate(language, "unknown")}</strong></div>)}</div><div className="marker-list"><div className="marker-list-heading"><Flag size={13} /><span>{translate(language, "markers")}</span><strong>{selectedSession.session.markers.length}</strong></div>{selectedSession.session.markers.map((marker) => <div className="marker-row" key={marker.id}><time>{formatChartTime(marker.timestamp, language)}</time><strong>{marker.label}</strong>{marker.note && <span>{marker.note}</span>}</div>)}{!selectedSession.session.markers.length && <span className="no-markers">{translate(language, "noMarkers")}</span>}</div>{selectedSession.session.hidden ? <button className="archive-session-action restore" type="button" onClick={() => void handleRestore()}><Eye size={15} /> {translate(language, "showSession")}</button> : <button className="archive-session-action" type="button" onClick={() => setHideCandidate(selectedSession.session)}><EyeOff size={15} /> {translate(language, "hide")}</button>}</> : null}
         <div className="library-path"><span>{translate(language, "libraryLocation")}</span><code title={archivePath}>{archivePath || translate(language, "loading")}</code></div>
       </aside>
-    </main> : <Suspense fallback={<main className="statistics-workspace" aria-busy="true"><div className="statistics-empty"><RefreshCw className="spin" size={28} /><span>{translate(language, "loading")}</span></div></main>}><StatisticsView language={language} sessions={archive.filter((session) => !session.hidden)} classifications={classifications} onRefresh={async () => { setArchive(await listSessions(false)); }} onOpenSession={openArchiveSession} loadComparison={compareSessions} onExportMeasurements={handleFilteredMeasurementExport} onExportStatistics={handleFilteredStatisticsExport} /></Suspense>}
-    {setupOpen && <SetupDialog settings={settings} archivePath={archivePath} onClose={() => setSetupOpen(false)} onSaved={handleSettingsSaved} />}
+    </main> : <Suspense fallback={<main className="statistics-workspace" aria-busy="true"><div className="statistics-empty"><RefreshCw className="spin" size={28} /><span>{translate(language, "loading")}</span></div></main>}><StatisticsView language={language} soundLevels={soundLevels} sessions={archive.filter((session) => !session.hidden)} classifications={classifications} onRefresh={async () => { setArchive(await listSessions(false)); }} onOpenSession={openArchiveSession} loadComparison={compareSessions} onExportMeasurements={handleFilteredMeasurementExport} onExportStatistics={handleFilteredStatisticsExport} /></Suspense>}
+    {setupOpen && <SetupDialog settings={settings} archivePath={archivePath} recording={!!activeSession} onClose={() => setSetupOpen(false)} onSaved={handleSettingsSaved} />}
     {lateStartPrompt && <div className="modal-backdrop" role="presentation">
       <section className="confirm-dialog late-start-dialog" role="dialog" aria-modal="true" aria-labelledby="late-start-dialog-title">
         <div className="confirm-dialog-header"><div className="hide-icon late-start-icon"><Clock3 size={18} /></div></div>

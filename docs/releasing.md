@@ -26,7 +26,7 @@ pre-releases.
 
 Manual platform builds are available in:
 
-- `.github/workflows/build-fedora.yml` — Fedora 44 x64 RPM.
+- `.github/workflows/build-fedora.yml` — Fedora 44 and 45 x64 RPM builds and installation checks.
 - `.github/workflows/build-windows.yml` — Windows x64 NSIS installer.
 - `.github/workflows/build-macos.yml` — macOS DMGs for Apple Silicon (arm64)
   and Intel (x64).
@@ -56,8 +56,16 @@ with `npm run tauri signer generate -- -w work/sound-monitor-updater.key`, then
 add the private key contents as the repository Actions secret
 `TAURI_SIGNING_PRIVATE_KEY`. Keep the private key backed up securely and never
 commit or replace it; the matching public key is embedded in the application.
-The release workflow signs the RPM, attaches its signature to the GitHub
-Release, and writes `latest.json` to `main` for the application to check.
+
+The release workflow also signs the RPM package itself with the OpenPGP key in
+the `TAURI_SIGNING_RPM_KEY` Actions secret. Its public key is maintained in
+`packaging/fedora/RPM-GPG-KEY-sound-monitor` and attached to the GitHub Release.
+Before installing the first RPM that uses this key, download the public key and
+RPM from the release, then import the key once with
+`sudo rpmkeys --import ./RPM-GPG-KEY-sound-monitor` and install the RPM with
+`sudo dnf install ./Sound.Monitor-<version>-1.x86_64.rpm`. Fedora 45 requires a
+trusted RPM signature. The release workflow checks that signature before it
+publishes the Tauri updater signature and writes `latest.json` to `main`.
 
 An installed copy checks after startup and then every six hours. It waits while
 a session is recording or a meter is connected. Fedora asks the signed-in user

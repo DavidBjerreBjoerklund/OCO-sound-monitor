@@ -52,10 +52,11 @@ The LIVE workspace currently provides:
 - dedicated Statistics workspace with date, event, engineer, measurement-profile,
   maximum-level, and red-zone filters,
 - compact session profiles combining time-weighted Leq, central 80% range,
-  observed minimum/maximum, and percentage of measured time at or above 90 dB,
+  observed minimum/maximum, and percentage of measured time at or above the red limit,
 - normalized aggregate profiles for sessions of the same event type,
 - timestamped live markers with optional notes, persisted immediately,
-- green/yellow/red level indication with thresholds at 82 dB and 90 dB,
+- green/yellow/red level indication with adjustable yellow and red limits,
+  defaulting to 82 dB and 88 dB respectively,
 - accumulated time in the red zone with threshold-crossing interpolation,
 - marker lines and annotations on live and historical graphs,
 - portable exports containing `session.json`, `measurements.csv`, and
@@ -94,9 +95,15 @@ soundcheck = Soundcheck
 ```
 
 Classification identifiers use ASCII letters, digits, and hyphens, while labels
-may use normal UTF-8 text. Use the Setup tab to edit language and classifications.
+may use normal UTF-8 text. Use **Settings** to edit language and classifications.
+In **Sound levels**, set the yellow warning and red maximum in whole dB from
+30 to 130. The yellow limit must be below the red limit. Change the red limit
+between recordings. Archive statistics are recalculated from existing
+measurements when the limit changes.
+
 Edit schedule times in the recording panel's **Starttid** list. Each row has a
-local time and an active checkbox, and applies every day. At an active time,
+local time and an active checkbox. Select weekdays for each event type in
+**Settings → Automatic start**. No days are selected by default. At an active time on a selected day,
 the app starts a session if none is recording, or splits the active recording
 and starts a new session. If the app opens after one or more active times, it
 uses only the latest active time that has passed.
@@ -144,7 +151,7 @@ version is recorded separately. New recordings retain every raw sample
 
 Rust owns live, archive and exported session statistics. Leq is
 `10 log10(integral(10^(dB/10)) / observed time)`, integrating energy trapezoidally
-between successive samples from the same device. Time at or above 90 dB uses
+between successive samples from the same device. Time at or above the red limit uses
 linear dB threshold crossings. Gaps over two seconds and non-positive intervals
 contribute no duration; there is no extrapolation before the first or after the
 last sample. Minimum and maximum include the entire recording. For multiple

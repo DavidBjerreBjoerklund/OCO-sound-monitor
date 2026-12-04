@@ -128,8 +128,12 @@ fn get_settings(state: State<'_, AppSettings>) -> Result<AppSettings, String> {
 }
 
 #[tauri::command]
-fn save_settings(state: State<'_, AppSettings>, contents: String) -> Result<AppSettings, String> {
-    state.save(&contents)
+fn save_settings(
+    state: State<'_, AppSettings>,
+    sessions: State<'_, SessionStore>,
+    contents: String,
+) -> Result<AppSettings, String> {
+    sessions.save_settings(state.parse_update(&contents)?)
 }
 
 #[tauri::command]
@@ -330,8 +334,9 @@ pub fn run() {
                 .app_data_dir()
                 .map_err(|error| error.to_string())?
                 .join("Sessions");
-            app.manage(AppSettings::load(&resource_dir, &root)?);
-            app.manage(SessionStore::new(root)?);
+            let settings = AppSettings::load(&resource_dir, &root)?;
+            app.manage(SessionStore::new(root, settings.sound_levels.maximum_db)?);
+            app.manage(settings);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

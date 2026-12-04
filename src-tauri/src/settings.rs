@@ -6,6 +6,22 @@ use serde::Serialize;
 
 const SETTINGS_FILE_NAME: &str = "sound-monitor.ini";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundLevels {
+    pub warning_db: u8,
+    pub maximum_db: u8,
+}
+
+impl Default for SoundLevels {
+    fn default() -> Self {
+        Self {
+            warning_db: 82,
+            maximum_db: 88,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Classification {
@@ -25,6 +41,7 @@ pub struct StartTimePoint {
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub language: String,
+    pub sound_levels: SoundLevels,
     pub soundcheck_start_time: String,
     pub service_start_time: String,
     pub auto_start_enabled: bool,
@@ -42,11 +59,12 @@ impl AppSettings {
         let contents = fs::read_to_string(path).map_err(|e| e.to_string())?;
         parse_settings(&contents, path)
     }
-    pub fn save(&self, contents: &str) -> Result<Self, String> {
-        let path = Path::new(&self.file_path);
-        let settings = parse_settings(contents, path)?;
-        crate::backend::atomic_write(path, contents.as_bytes())?;
-        Ok(settings)
+    pub fn parse_update(&self, contents: &str) -> Result<Self, String> {
+        parse_settings(contents, Path::new(&self.file_path))
+    }
+
+    pub fn persist(&self) -> Result<(), String> {
+        crate::backend::atomic_write(Path::new(&self.file_path), self.ini_contents.as_bytes())
     }
 
     pub fn load(resource_dir: &Path, sessions_dir: &Path) -> Result<Self, String> {
@@ -102,6 +120,7 @@ fn parse_settings(contents: &str, path: &Path) -> Result<AppSettings, String> {
     let mut nextcloud = crate::backend::NextcloudConfig::default();
     let mut section = "";
     let mut language = "da".to_owned();
+    let mut sound_levels = SoundLevels::default();
     let mut soundcheck_start_time = None;
     let mut service_start_time = None;
     let mut auto_start_enabled = true;
@@ -155,6 +174,12 @@ fn parse_settings(contents: &str, path: &Path) -> Result<AppSettings, String> {
                 _ => return Err("Ukendt Nextcloud-indstilling".into()),
             },
             "general" if key == "language" => language = value.to_ascii_lowercase(),
+            "sound_levels" if key == "warning_db" => {
+                sound_levels.warning_db = parse_sound_level(value, key)?;
+            }
+            "sound_levels" if key == "maximum_db" => {
+                sound_levels.maximum_db = parse_sound_level(value, key)?;
+            }
             "service" if key == "soundcheck_start_time" => {
                 soundcheck_start_time = Some(value.to_owned())
             }
@@ -340,11 +365,15 @@ fn parse_settings(contents: &str, path: &Path) -> Result<AppSettings, String> {
     let mut seen_ids = HashSet::new();
     classifications.retain(|classification| seen_ids.insert(classification.id.clone()));
 
+    if sound_levels.warning_db >= sound_levels.maximum_db {
+        return Err("Den gule lydgrænse skal være lavere end den røde.".into());
+    }
     nextcloud.validate()?;
     Ok(AppSettings {
         nextcloud,
         ini_contents: contents.to_owned(),
         language,
+        sound_levels,
         soundcheck_start_time,
         service_start_time,
         auto_start_enabled,
@@ -353,6 +382,14 @@ fn parse_settings(contents: &str, path: &Path) -> Result<AppSettings, String> {
         classifications,
         file_path: path.display().to_string(),
     })
+}
+
+fn parse_sound_level(value: &str, key: &str) -> Result<u8, String> {
+    value
+        .parse::<u8>()
+        .ok()
+        .filter(|level| (30..=130).contains(level))
+        .ok_or_else(|| format!("[sound_levels] {key} skal være et helt tal fra 30 til 130 dB."))
 }
 
 fn parse_bool(value: &str, key: &str, path: &Path) -> Result<bool, String> {
@@ -399,20 +436,21 @@ mod tests {
         let settings = super::AppSettings::load(std::path::Path::new(".."), dir.path()).unwrap();
         let original = std::fs::read(&settings.file_path).unwrap();
         assert!(settings
-            .save(&settings.ini_contents.replace("10:30", "25:90"))
+            .parse_update(&settings.ini_contents.replace("10:30", "25:90"))
             .is_err());
         assert_eq!(std::fs::read(&settings.file_path).unwrap(), original);
         assert!(settings
-            .save(&(settings.ini_contents.clone() + "\npassword = secret\n"))
+            .parse_update(&(settings.ini_contents.clone() + "\npassword = secret\n"))
             .is_err());
         assert_eq!(std::fs::read(&settings.file_path).unwrap(), original);
         let updated = settings
-            .save(
+            .parse_update(
                 &settings
                     .ini_contents
                     .replace("language = da", "language = en"),
             )
             .unwrap();
+        updated.persist().unwrap();
         assert_eq!(updated.language, "en");
         assert_eq!(settings.reload().unwrap().language, "en");
     }
@@ -443,7 +481,20 @@ mod tests {
 
         assert_eq!(settings.language, "da");
         assert_eq!(settings.soundcheck_start_time, "09:30");
+        assert_eq!(settings.sound_levels.warning_db, 82);
+        assert_eq!(settings.sound_levels.maximum_db, 88);
         assert_eq!(settings.classifications[0].label, "Gudstjeneste");
+    }
+
+    #[test]
+    fn validates_custom_sound_limits() {
+        let ini = "[service]\nstart_time = 10:30\n[classifications]\nservice = Gudstjeneste\n";
+        let custom = format!("{ini}[sound_levels]\nwarning_db = 80\nmaximum_db = 85\n");
+        let settings = parse_settings(&custom, Path::new("test.ini")).unwrap();
+        assert_eq!(settings.sound_levels.warning_db, 80);
+        assert_eq!(settings.sound_levels.maximum_db, 85);
+        assert!(parse_settings(&custom.replace("80", "85"), Path::new("test.ini")).is_err());
+        assert!(parse_settings(&custom.replace("85", "131"), Path::new("test.ini")).is_err());
     }
 
     #[test]

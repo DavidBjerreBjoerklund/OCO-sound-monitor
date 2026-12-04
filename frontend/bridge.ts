@@ -1,7 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { previewStatistics } from "./previewStatistics";
 import { save } from "@tauri-apps/plugin-dialog";
-import { iniValue, startTimePoints } from "./setupIni";
+import { defaultSoundLevels, iniValue, soundLevelsFromIni, startTimePoints } from "./setupIni";
 import type {
   DeviceDescriptor,
   DeviceEvent,
@@ -45,6 +45,7 @@ export async function getSettings(): Promise<AppSettings> {
   const language = previewLanguage();
   mockSettings = {
     language,
+    soundLevels: defaultSoundLevels,
     soundcheckStartTime: "09:30",
     serviceStartTime: "10:30",
     autoStartEnabled: true,
@@ -239,6 +240,7 @@ export async function stopSession(): Promise<Session> {
 
 export async function listSessions(includeHidden = false): Promise<SessionSummary[]> {
   if (isDesktopRuntime()) return invoke<SessionSummary[]>("list_sessions", { includeHidden });
+  const { soundLevels } = await getSettings();
   return [...mockArchive.values()].filter(({ session }) => includeHidden || !session.hidden).map(({ session, measurements }) => {
     const levels = measurements.map((measurement) => measurement.levelDb);
     const sorted = [...levels].sort((left, right) => left - right);
@@ -253,7 +255,7 @@ export async function listSessions(includeHidden = false): Promise<SessionSummar
       responsibleEngineerName: session.responsibleEngineerName,
       deviceCount: session.devices.length,
       averageDb: levels.length ? levels.reduce((sum, value) => sum + value, 0) / levels.length : null,
-      ...previewStatistics(measurements), typicalLowDb: quantile(0.1), typicalHighDb: quantile(0.9),
+      ...previewStatistics(measurements, soundLevels.maximumDb), typicalLowDb: quantile(0.1), typicalHighDb: quantile(0.9),
       weightings: [...new Set(measurements.flatMap((measurement) => measurement.weighting ? [measurement.weighting] : []))],
       responses: [...new Set(measurements.flatMap((measurement) => measurement.response ? [measurement.response] : []))],
     };
@@ -363,15 +365,23 @@ export async function setSessionHidden(id: string, hidden: boolean): Promise<Ses
 
 export async function getActiveStatistics(): Promise<LiveStatistics | null> {
   if (isDesktopRuntime()) return invoke<LiveStatistics | null>("get_active_statistics");
+  const { soundLevels } = await getSettings();
   if (!mockActive) return null;
-  return { ...previewStatistics(mockActive.measurements), sessionId: mockActive.session.id };
+  return { ...previewStatistics(mockActive.measurements, soundLevels.maximumDb), sessionId: mockActive.session.id };
 }
 export async function saveSettings(contents: string): Promise<AppSettings> {
   if (isDesktopRuntime()) return invoke<AppSettings>("save_settings", { contents });
   const current = mockSettings ?? await getSettings();
   const language = iniValue(contents, "general", "language");
+  const soundLevels = soundLevelsFromIni(contents);
+  if (mockActive && soundLevels.maximumDb !== current.soundLevels.maximumDb) {
+    throw new Error(current.language === "da"
+      ? "Stop optagelsen, før du ændrer den røde lydgrænse."
+      : "Stop the recording before changing the red sound limit.");
+  }
   mockSettings = {
     ...current,
+    soundLevels,
     ...(language === "da" || language === "en" ? { language } : {}),
     startTimes: startTimePoints(contents),
     iniContents: contents,
