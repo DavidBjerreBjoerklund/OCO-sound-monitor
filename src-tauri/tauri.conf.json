@@ -36,6 +36,7 @@
         }
       },
       "rpm": {
+        "epoch": 1,
         "files": {
           "/usr/share/metainfo/dk.soundmonitor.desktop.metainfo.xml": "metainfo/dk.soundmonitor.desktop.metainfo.xml",
           "/usr/lib/udev/rules.d/70-sound-monitor-serial.rules": "udev/70-sound-monitor-serial.rules"

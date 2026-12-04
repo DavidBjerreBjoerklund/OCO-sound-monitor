@@ -65,6 +65,9 @@ to authorize installing the RPM, and the app restarts after installation. A
 copy installed before the updater is added needs one manual update to a new
 signed release; later releases can update automatically.
 
+Keep the RPM epoch at 1 for future releases. The older RPMs stored pre-release
+versions with a hyphen, which RPM otherwise sorts above the new tilde format.
+
 The Fedora RPM also installs a udev rule for USB serial adapters. It grants
 device access to the active desktop user through systemd-logind and refreshes
 the permissions for currently attached adapters after installation.

@@ -66,7 +66,17 @@ jobs:
           packages=(target/release/bundle/rpm/*.rpm)
           test "${#packages[@]}" -eq 1
           rpm -qp --queryformat '%{NAME} %{VERSION} %{ARCH}\n' "${packages[0]}"
-          dnf -y install "./${packages[0]}"
+          previous_rpm=$(mktemp --suffix=.rpm)
+          trap 'rm -f "$previous_rpm"' EXIT
+          curl --fail --silent --show-error --location \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.2.0-beta.1/Sound.Monitor-0.2.0-beta.1-1.x86_64.rpm" \
+            --output "$previous_rpm"
+          echo "0b733dd00ca1cd4ab655ddc38108d08d76a867b16a327340b6607b366ab87b6c  $previous_rpm" | sha256sum --check
+          dnf -y install "$previous_rpm"
+          rpm -U "${packages[0]}"
+          package_format='%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}'
+          test "$(rpm -q --queryformat "$package_format" sound-monitor)" = \
+            "$(rpm -qp --queryformat "$package_format" "${packages[0]}")"
           udevadm verify /usr/lib/udev/rules.d/70-sound-monitor-serial.rules
           binary=$(rpm -qlp "${packages[0]}" | sed -n '/^\/usr\/bin\//p')
           test -x "$binary"
