@@ -2,5 +2,6 @@
 /node_modules/
 /dist/
 /artifacts/
+/work/
 *.tsbuildinfo
 .DS_Store

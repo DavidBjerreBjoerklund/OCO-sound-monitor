@@ -13,6 +13,8 @@ use sound_monitor::template::{
     apply_template_defaults, default_sunday_service_template, matching_templates,
 };
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use tauri::Emitter;
 use tauri::{Manager, State};
 
 use manager::{ConnectOptions, DeviceEvent, DeviceManager};
@@ -35,6 +37,71 @@ fn list_devices() -> Result<Vec<DeviceDescriptor>, String> {
     DigitalSound8922Driver::default()
         .discover()
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: tauri::AppHandle,
+    devices: State<'_, DeviceManager>,
+    sessions: State<'_, SessionStore>,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use tauri_plugin_updater::UpdaterExt;
+
+        let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+        let is_fedora = os_release.lines().any(|line| {
+            line.strip_prefix("ID=")
+                .is_some_and(|value| value.trim_matches('"') == "fedora")
+        });
+        if !is_fedora {
+            return Ok(());
+        }
+
+        let updater = match app
+            .updater_builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+        {
+            Ok(updater) => updater,
+            Err(error) => {
+                eprintln!("Could not prepare update check: {error}");
+                return Ok(());
+            }
+        };
+        let update = match updater.check().await {
+            Ok(update) => update,
+            Err(error) => {
+                eprintln!("Could not check for updates: {error}");
+                return Ok(());
+            }
+        };
+        let Some(update) = update else {
+            return Ok(());
+        };
+
+        let version = update.version.clone();
+        let bytes = update
+            .download(|_, _| {}, || {})
+            .await
+            .map_err(|error| format!("Kunne ikke hente opdatering {version}: {error}"))?;
+
+        // A session or device may have become active while the update was downloading.
+        if devices.has_connections() || sessions.has_active_session()? {
+            return Ok(());
+        }
+
+        let _ = app.emit("update-starting", version);
+        update
+            .install(&bytes)
+            .map_err(|error| format!("Kunne ikke installere opdateringen: {error}"))?;
+        app.restart();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = (app, devices, sessions);
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -247,6 +314,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(DeviceManager::default())
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            app.handle()
+                .plugin(tauri_plugin_updater::Builder::new().build())?;
+
             let resource_dir = app
                 .path()
                 .resource_dir()
@@ -279,7 +350,8 @@ pub fn run() {
             export_session,
             export_measurements_csv,
             export_statistics_csv,
-            set_session_hidden
+            set_session_hidden,
+            check_for_updates
         ])
         .build(tauri::generate_context!())
         .expect("error while building Sound Monitor");

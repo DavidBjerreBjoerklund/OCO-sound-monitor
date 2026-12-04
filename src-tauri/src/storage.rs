@@ -178,6 +178,14 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
+    pub fn has_active_session(&self) -> Result<bool, String> {
+        let active = self
+            .active
+            .lock()
+            .map_err(|_| "Sessionslageret er låst.".to_owned())?;
+        Ok(active.is_some())
+    }
+
     pub fn new(root: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&root)
             .map_err(|error| format!("Kunne ikke oprette sessionsmappe: {error}"))?;
@@ -852,7 +860,10 @@ fn backup_measurement_csv(root: &Path, source: &Path) -> Result<(), String> {
         .map_err(|error| format!("Målefilen ligger uden for sessionsmappen: {error}"))?;
     let backup = root.join("backups").join(relative_path);
     let original = fs::read(source).map_err(|error| {
-        format!("Kunne ikke læse den gamle målefil {}: {error}", source.display())
+        format!(
+            "Kunne ikke læse den gamle målefil {}: {error}",
+            source.display()
+        )
     })?;
 
     match fs::read(&backup) {

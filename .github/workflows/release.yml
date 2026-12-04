@@ -5,6 +5,10 @@ on:
     tags:
       - 'v*'
 
+concurrency:
+  group: sound-monitor-release
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -48,14 +52,23 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build Fedora RPM
-        run: npm run tauri build -- --bundles rpm
+      - name: Build signed Fedora RPM
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            echo "Configure the TAURI_SIGNING_PRIVATE_KEY repository secret before publishing updater-enabled releases." >&2
+            exit 1
+          fi
+          npm run tauri build -- --bundles rpm --config '{"bundle":{"createUpdaterArtifacts":true}}'
 
       - name: Upload Fedora RPM
         uses: actions/upload-artifact@v7
         with:
           name: Sound-Monitor-${{ github.ref_name }}-Fedora-x64-RPM
-          path: target/release/bundle/rpm/*.rpm
+          path: |
+            target/release/bundle/rpm/*.rpm
+            target/release/bundle/rpm/*.rpm.sig
           if-no-files-found: error
 
   windows:
@@ -178,4 +191,53 @@ jobs:
             gh release upload "${GITHUB_REF_NAME}" "${assets[@]}" --clobber --repo "${GITHUB_REPOSITORY}"
           else
             gh release create "${GITHUB_REF_NAME}" "${assets[@]}" "${release_args[@]}" --repo "${GITHUB_REPOSITORY}"
+          fi
+
+      - name: Check out main for the Fedora update manifest
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          path: update-manifest
+
+      - name: Publish Fedora update manifest on main
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rpm="$(find release-assets -type f -name '*.rpm' -print -quit)"
+          if [[ -z "$rpm" || ! -s "${rpm}.sig" ]]; then
+            echo "A signed Fedora RPM and its signature are required to publish the update manifest." >&2
+            exit 1
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          rpm_name="$(basename "$rpm")"
+          download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${rpm_name}"
+          python3 - "$version" "$download_url" "${rpm}.sig" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          manifest = {
+              "version": sys.argv[1],
+              "notes": f"Sound Monitor {sys.argv[1]}",
+              "platforms": {
+                  "linux-x86_64": {
+                      "url": sys.argv[2],
+                      "signature": pathlib.Path(sys.argv[3]).read_text(encoding="utf-8").strip(),
+                  }
+              },
+          }
+          pathlib.Path("update-manifest/latest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+          cd update-manifest
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add latest.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update Fedora updater manifest for ${GITHUB_REF_NAME}"
+            git push origin HEAD:main
           fi

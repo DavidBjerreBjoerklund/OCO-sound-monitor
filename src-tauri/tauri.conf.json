@@ -37,8 +37,10 @@
       },
       "rpm": {
         "files": {
-          "/usr/share/metainfo/dk.soundmonitor.desktop.metainfo.xml": "metainfo/dk.soundmonitor.desktop.metainfo.xml"
-        }
+          "/usr/share/metainfo/dk.soundmonitor.desktop.metainfo.xml": "metainfo/dk.soundmonitor.desktop.metainfo.xml",
+          "/usr/lib/udev/rules.d/70-sound-monitor-serial.rules": "udev/70-sound-monitor-serial.rules"
+        },
+        "postInstallScript": "scripts/post-install-fedora.sh"
       }
     },
     "resources": {
@@ -55,6 +57,14 @@
     ],
     "macOS": {
       "signingIdentity": "-"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM0MTU4Mjk5MkJERjczMDMKUldRRGM5OHJtWUlWTklqRmFhWTErY2lBZ05EUmd3M1oxbFFpQ2dJbUthN0wreFZuMXYzMTgrNDIK",
+      "endpoints": [
+        "https://raw.githubusercontent.com/DavidBjerreBjoerklund/OCO-sound-monitor/main/latest.json"
+      ]
     }
   }
 }
