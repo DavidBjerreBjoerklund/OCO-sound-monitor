@@ -19,8 +19,14 @@ export interface StartTimePoint {
   enabled: boolean;
 }
 
+export interface SoundLevels {
+  warningDb: number;
+  maximumDb: number;
+}
+
 export interface AppSettings {
   language: "da" | "en";
+  soundLevels: SoundLevels;
   soundcheckStartTime: string;
   serviceStartTime: string;
   autoStartEnabled: boolean;
@@ -149,6 +155,7 @@ export interface SessionSummary {
   typicalLowDb: number | null;
   typicalHighDb: number | null;
   observedSeconds: number;
+  redZoneThresholdDb: number;
   redZoneSeconds: number;
   redZonePercent: number;
   weightings: FrequencyWeighting[];

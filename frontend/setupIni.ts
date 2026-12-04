@@ -1,5 +1,7 @@
 // Preserve unrelated sections, ordering and comments when editing form fields.
-import type { StartTimePoint } from "./types";
+import type { SoundLevels, StartTimePoint } from "./types";
+
+export const defaultSoundLevels: SoundLevels = { warningDb: 82, maximumDb: 88 };
 
 export const eventDaysOfWeek = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
 export type EventDay = typeof eventDaysOfWeek[number];
@@ -37,10 +39,18 @@ export function setIniValue(contents: string, section: string, key: string, valu
 
 export function eventDays(contents: string, eventType: string): EventDay[] {
   const value = iniValue(contents, "event_days", eventType).toLowerCase();
-  if (!value) return [...eventDaysOfWeek];
-  if (value === "none") return [];
+  if (!value || value === "none") return [];
   const configured = new Set(value.split(/[\s,]+/).filter(Boolean));
   return eventDaysOfWeek.filter((day) => configured.has(day));
+}
+
+export function soundLevelsFromIni(contents: string): SoundLevels {
+  const warningDb = Number(iniValue(contents, "sound_levels", "warning_db") || defaultSoundLevels.warningDb);
+  const maximumDb = Number(iniValue(contents, "sound_levels", "maximum_db") || defaultSoundLevels.maximumDb);
+  if (!Number.isInteger(warningDb) || !Number.isInteger(maximumDb) || warningDb < 30 || maximumDb > 130 || warningDb >= maximumDb) {
+    throw new Error("The yellow and red sound limits must be whole numbers between 30 and 130 dB, with yellow below red.");
+  }
+  return { warningDb, maximumDb };
 }
 
 export function setEventDays(contents: string, eventType: string, days: EventDay[]): string {
@@ -51,7 +61,7 @@ export function setEventDays(contents: string, eventType: string, days: EventDay
 
 export function eventTypeIsActiveOnDate(contents: string, eventType: string, date: string): boolean {
   const [year, month, day] = date.split("-").map(Number);
-  if (!year || !month || !day) return true;
+  if (!year || !month || !day) return false;
   const weekday = new Date(year, month - 1, day).getDay();
   const weekdayKey = (["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const)[weekday];
   return eventDays(contents, eventType).includes(weekdayKey);

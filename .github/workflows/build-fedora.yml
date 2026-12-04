@@ -69,9 +69,9 @@ jobs:
           previous_rpm=$(mktemp --suffix=.rpm)
           trap 'rm -f "$previous_rpm"' EXIT
           curl --fail --silent --show-error --location \
-            "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.2.0-beta.1/Sound.Monitor-0.2.0-beta.1-1.x86_64.rpm" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.2.0-beta.3/Sound.Monitor-0.2.0-beta.3-1.x86_64.rpm" \
             --output "$previous_rpm"
-          echo "0b733dd00ca1cd4ab655ddc38108d08d76a867b16a327340b6607b366ab87b6c  $previous_rpm" | sha256sum --check
+          echo "666f74bb9cbe7131becdd1aadfd0379fa09845bed754f38e076f0cd2a5390ab4  $previous_rpm" | sha256sum --check
           dnf -y install "$previous_rpm"
           rpm -U "${packages[0]}"
           package_format='%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}'

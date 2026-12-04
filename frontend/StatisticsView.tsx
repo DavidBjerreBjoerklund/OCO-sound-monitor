@@ -4,13 +4,14 @@ import {
   Area, AreaChart, CartesianGrid, Line, ReferenceLine, ResponsiveContainer,
   Tooltip, XAxis, YAxis,
 } from "recharts";
-import type { Classification, ComparisonSeries, SessionSummary } from "./types";
+import type { Classification, ComparisonSeries, SessionSummary, SoundLevels } from "./types";
 import { localeFor, translate, type Language } from "./i18n";
 
 interface StatisticsViewProps {
   sessions: SessionSummary[];
   classifications: Classification[];
   language: Language;
+  soundLevels: SoundLevels;
   onRefresh: () => Promise<void>;
   onOpenSession: (id: string) => Promise<void>;
   loadComparison: (ids: string[]) => Promise<ComparisonSeries>;
@@ -41,10 +42,11 @@ function profileLabel(session: SessionSummary, language: Language): string {
   return `${weighting} · ${response}`;
 }
 
-function SessionProfiles({ sessions, onOpenSession, language }: {
+function SessionProfiles({ sessions, onOpenSession, language, redZoneThresholdDb }: {
   sessions: SessionSummary[];
   onOpenSession: (id: string) => Promise<void>;
   language: Language;
+  redZoneThresholdDb: number;
 }) {
   const rowHeight = 42;
   const top = 15;
@@ -54,16 +56,23 @@ function SessionProfiles({ sessions, onOpenSession, language }: {
   const width = 1000;
   const plotWidth = width - left - right;
   const height = Math.max(190, top + sessions.length * rowHeight + bottom);
-  const x = (level: number) => left + (Math.max(40, Math.min(110, level)) - 40) / 70 * plotWidth;
-  const ticks = [40, 50, 60, 70, 80, 90, 100, 110];
+  const lowerDb = Math.min(40, Math.floor(redZoneThresholdDb / 10) * 10);
+  const maximumDb = sessions.reduce(
+    (maximum, session) => Math.max(maximum, session.maximumDb ?? 0),
+    Math.max(110, redZoneThresholdDb + 5),
+  );
+  const upperDb = Math.ceil(maximumDb / 10) * 10;
+  const x = (level: number) => left + (Math.max(lowerDb, Math.min(upperDb, level)) - lowerDb) / (upperDb - lowerDb) * plotWidth;
+  const ticks = Array.from({ length: (upperDb - lowerDb) / 10 + 1 }, (_, index) => lowerDb + index * 10);
 
   return <div className="profile-chart-scroll">
     <svg className="profile-chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${translate(language, "sessionProfiles")}: Leq · ${translate(language, "typicalRange")} · ${translate(language, "maximum")} · ${translate(language, "timeInRed")}`}>
       <rect className="profile-plot-frame" x={left} y={top} width={plotWidth} height={sessions.length * rowHeight} />
       {ticks.map((tick) => <g key={tick}>
-        <line className={`profile-grid-line ${tick === 90 ? "danger" : ""}`} x1={x(tick)} x2={x(tick)} y1={top} y2={top + sessions.length * rowHeight} />
+        <line className="profile-grid-line" x1={x(tick)} x2={x(tick)} y1={top} y2={top + sessions.length * rowHeight} />
         <text className="profile-axis-label" x={x(tick)} y={height - 18} textAnchor="middle">{tick}</text>
       </g>)}
+      <line className="profile-grid-line danger" x1={x(redZoneThresholdDb)} x2={x(redZoneThresholdDb)} y1={top} y2={top + sessions.length * rowHeight} />
       {sessions.map((session, index) => {
         const y = top + index * rowHeight + rowHeight / 2;
         const minimum = session.minimumDb ?? session.typicalLowDb ?? 40;
@@ -72,7 +81,7 @@ function SessionProfiles({ sessions, onOpenSession, language }: {
         const typicalHigh = session.typicalHighDb ?? maximum;
         const leq = session.leqDb ?? session.averageDb ?? minimum;
         return <g className="profile-row" key={session.id} tabIndex={0} role="button" aria-label={`${translate(language, "open")} ${session.title}`} onClick={() => void onOpenSession(session.id)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") void onOpenSession(session.id); }}>
-          <title>{`${session.title}: Leq ${leq.toFixed(1)} dB, ${translate(language, "typical")} ${typicalLow.toFixed(1)}–${typicalHigh.toFixed(1)} dB, ${translate(language, "maximumShort")} ${maximum.toFixed(1)} dB, ${session.redZonePercent.toFixed(1)} % ${translate(language, "over90")}`}</title>
+          <title>{`${session.title}: Leq ${leq.toFixed(1)} dB, ${translate(language, "typical")} ${typicalLow.toFixed(1)}–${typicalHigh.toFixed(1)} dB, ${translate(language, "maximumShort")} ${maximum.toFixed(1)} dB, ${session.redZonePercent.toFixed(1)} % ≥ ${session.redZoneThresholdDb} dB`}</title>
           <rect className="profile-row-hit" x={0} y={y - rowHeight / 2} width={width} height={rowHeight} />
           <text className="profile-title" x={left - 12} y={y - 3} textAnchor="end">{session.title.length > 24 ? `${session.title.slice(0, 23)}…` : session.title}</text>
           <text className="profile-date" x={left - 12} y={y + 13} textAnchor="end">{formatDate(session.eventDate, language)} · {profileLabel(session, language)}</text>
@@ -84,12 +93,12 @@ function SessionProfiles({ sessions, onOpenSession, language }: {
         </g>;
       })}
       <text className="profile-axis-title" x={left + plotWidth / 2} y={height - 3} textAnchor="middle">{translate(language, "soundLevel")}</text>
-      <text className="profile-column-label" x={width - 4} y={11} textAnchor="end">{translate(language, "shareAbove90")}</text>
+      <text className="profile-column-label" x={width - 4} y={11} textAnchor="end">{translate(language, "shareAtOrAbove")} {redZoneThresholdDb} dB</text>
     </svg>
   </div>;
 }
 
-function AggregateProfile({ comparison, language }: { comparison: ComparisonSeries | null; language: Language }) {
+function AggregateProfile({ comparison, language, soundLevels }: { comparison: ComparisonSeries | null; language: Language; soundLevels: SoundLevels }) {
   const data = comparison?.points.map((point) => ({
     position: point.positionPercent,
     median: point.medianDb,
@@ -100,9 +109,10 @@ function AggregateProfile({ comparison, language }: { comparison: ComparisonSeri
       <AreaChart data={data} margin={{ top: 15, right: 20, bottom: 10, left: -8 }}>
         <CartesianGrid vertical={false} stroke="#303531" />
         <XAxis dataKey="position" type="number" domain={[0, 100]} ticks={[0, 20, 40, 60, 80, 100]} tickFormatter={(value) => `${value}%`} stroke="#7f8982" tickLine={false} axisLine={false} />
-        <YAxis domain={[40, 110]} ticks={[40, 50, 60, 70, 80, 90, 100, 110]} stroke="#7f8982" tickLine={false} axisLine={false} />
+        <YAxis domain={[Math.min(40, soundLevels.warningDb - 5), Math.max(110, soundLevels.maximumDb + 5)]} stroke="#7f8982" tickLine={false} axisLine={false} />
         <Tooltip contentStyle={{ background: "#202421", border: "1px solid #3b423d", borderRadius: 4, color: "#f0f2ee" }} formatter={(value, name) => name === "median" ? [`${Number(value).toFixed(1)} dB`, translate(language, "medianLeq")] : [`${(value as number[]).map((part) => part.toFixed(1)).join("–")} dB`, translate(language, "range")]} labelFormatter={(value) => `${Number(value).toFixed(0)} % ${translate(language, "throughEvent")}`} />
-        <ReferenceLine y={90} stroke="#df6657" strokeDasharray="4 4" />
+        <ReferenceLine y={soundLevels.warningDb} stroke="#caa23f" strokeDasharray="4 4" />
+        <ReferenceLine y={soundLevels.maximumDb} stroke="#df6657" strokeDasharray="4 4" />
         <Area type="monotone" dataKey="range" stroke="none" fill="#d79a5b" fillOpacity={0.2} isAnimationActive={false} />
         <Line type="monotone" dataKey="median" stroke="#79bfc9" strokeWidth={2.5} dot={false} isAnimationActive={false} />
       </AreaChart>
@@ -110,7 +120,7 @@ function AggregateProfile({ comparison, language }: { comparison: ComparisonSeri
   </div>;
 }
 
-export default function StatisticsView({ sessions, classifications, language, onRefresh, onOpenSession, loadComparison, onExportMeasurements, onExportStatistics }: StatisticsViewProps) {
+export default function StatisticsView({ sessions, classifications, language, soundLevels, onRefresh, onOpenSession, loadComparison, onExportMeasurements, onExportStatistics }: StatisticsViewProps) {
   const [view, setView] = useState<ViewMode>("profiles");
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
@@ -210,10 +220,10 @@ export default function StatisticsView({ sessions, classifications, language, on
         {view === "profiles" ? <><span><i className="legend-leq" />Leq</span><span><i className="legend-typical" />{translate(language, "typicalRange")}</span><span><i className="legend-full" />{translate(language, "fullRange")}</span><span><i className="legend-maximum" />{translate(language, "maximumShort")}</span></> : <><span><i className="legend-leq" />{translate(language, "medianLeq")}</span><span><i className="legend-typical" />{translate(language, "rangeBetweenSessions")}</span></>}
       </div>
       {!filtered.length ? <div className="statistics-empty"><BarChart3 size={30} /><strong>{translate(language, "noMatchingSessions")}</strong><span>{translate(language, "adjustFilters")}</span></div>
-        : view === "profiles" ? <SessionProfiles language={language} sessions={filtered} onOpenSession={onOpenSession} />
+        : view === "profiles" ? <SessionProfiles language={language} sessions={filtered} onOpenSession={onOpenSession} redZoneThresholdDb={soundLevels.maximumDb} />
           : comparisonBusy ? <div className="statistics-empty"><RefreshCw className="spin" size={28} /><strong>{translate(language, "calculatingAggregate")}</strong></div>
             : comparisonError ? <div className="statistics-empty"><strong>{translate(language, "comparisonError")}</strong><span>{comparisonError}</span></div>
-              : <AggregateProfile language={language} comparison={comparison} />}
+              : <AggregateProfile language={language} comparison={comparison} soundLevels={soundLevels} />}
     </section>
   </main>;
 }

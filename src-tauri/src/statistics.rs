@@ -3,7 +3,6 @@ use std::collections::HashMap;
 
 use crate::storage::StoredMeasurement;
 
-const RED_ZONE_DB: f64 = 90.0;
 const COMPARISON_BIN_COUNT: usize = 24;
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -47,16 +46,27 @@ pub struct ComparisonSeries {
 /// Session semantics v3: trapezoidal energy integration, linear dB crossings,
 /// per-device intervals up to 2 seconds. Device-time is summed, never connected
 /// across devices or missing intervals. No extrapolation beyond observed samples.
-#[derive(Default)]
 pub struct SessionAccumulator {
     previous: HashMap<String, StoredMeasurement>,
     statistics: MeasurementStatistics,
     energy_ms: f64,
     fallback_energy: f64,
+    red_zone_db: f64,
     pub sample_count: usize,
 }
 
 impl SessionAccumulator {
+    pub fn new(red_zone_db: u8) -> Self {
+        Self {
+            previous: HashMap::new(),
+            statistics: MeasurementStatistics::default(),
+            energy_ms: 0.0,
+            fallback_energy: 0.0,
+            red_zone_db: f64::from(red_zone_db),
+            sample_count: 0,
+        }
+    }
+
     pub fn add(&mut self, point: &StoredMeasurement) {
         if !point.level_db.is_finite()
             || !point.minimum_db.is_finite()
@@ -86,8 +96,12 @@ impl SessionAccumulator {
                 / 1000.0;
             if dt > 0.0 && dt <= 2000.0 {
                 stats.observed_seconds += dt / 1000.0;
-                stats.red_zone_seconds +=
-                    red_duration_ms(previous.level_db as f64, point.level_db as f64, dt) / 1000.0;
+                stats.red_zone_seconds += red_duration_ms(
+                    previous.level_db as f64,
+                    point.level_db as f64,
+                    dt,
+                    self.red_zone_db,
+                ) / 1000.0;
                 self.energy_ms += dt
                     * (10_f64.powf(previous.level_db as f64 / 10.0)
                         + 10_f64.powf(point.level_db as f64 / 10.0))
@@ -114,13 +128,16 @@ impl SessionAccumulator {
     }
 }
 
-pub fn calculate_statistics(measurements: &[StoredMeasurement]) -> MeasurementStatistics {
+pub fn calculate_statistics(
+    measurements: &[StoredMeasurement],
+    red_zone_db: u8,
+) -> MeasurementStatistics {
     let mut points: Vec<_> = measurements
         .iter()
         .filter(|p| p.level_db.is_finite())
         .collect();
     points.sort_by_key(|p| p.timestamp);
-    let mut accumulator = SessionAccumulator::default();
+    let mut accumulator = SessionAccumulator::new(red_zone_db);
     for point in &points {
         accumulator.add(point);
     }
@@ -164,16 +181,16 @@ pub fn aggregate_sessions(sessions: &[Vec<StoredMeasurement>]) -> ComparisonSeri
     }
 }
 
-fn red_duration_ms(previous: f64, current: f64, interval_ms: f64) -> f64 {
-    match (previous >= RED_ZONE_DB, current >= RED_ZONE_DB) {
+fn red_duration_ms(previous: f64, current: f64, interval_ms: f64, red_zone_db: f64) -> f64 {
+    match (previous >= red_zone_db, current >= red_zone_db) {
         (true, true) => interval_ms,
         (false, false) => 0.0,
         (false, true) => {
-            let crossing = (RED_ZONE_DB - previous) / (current - previous);
+            let crossing = (red_zone_db - previous) / (current - previous);
             interval_ms * (1.0 - crossing)
         }
         (true, false) => {
-            let crossing = (previous - RED_ZONE_DB) / (previous - current);
+            let crossing = (previous - red_zone_db) / (previous - current);
             interval_ms * crossing
         }
     }
@@ -294,7 +311,7 @@ mod tests {
                 point
             })
             .collect();
-        let mut accumulator = super::SessionAccumulator::default();
+        let mut accumulator = super::SessionAccumulator::new(88);
         let mut previous_red = 0.0;
         for point in &points {
             accumulator.add(point);
@@ -302,7 +319,7 @@ mod tests {
             previous_red = accumulator.snapshot().red_zone_seconds;
         }
         let live = accumulator.snapshot();
-        let saved = calculate_statistics(&points);
+        let saved = calculate_statistics(&points, 88);
         assert_eq!(live.minimum_db, Some(70.0));
         assert_eq!(live.maximum_db, Some(110.0));
         assert!(live.red_zone_seconds > 199.0);
@@ -318,7 +335,7 @@ mod tests {
             measurement(1, 100.0),
             measurement(3, 100.0),
         ];
-        let stats = calculate_statistics(&points);
+        let stats = calculate_statistics(&points, 90);
         let expected = 10.0 * (((1e8 + 1e10) / 2.0 + 2.0 * 1e10) / 3.0_f64).log10();
         assert!((stats.leq_db.unwrap() as f64 - expected).abs() < 0.0001);
         assert!((stats.red_zone_seconds - 2.5).abs() < 0.0001);
@@ -326,16 +343,19 @@ mod tests {
 
     #[test]
     fn devices_are_never_joined_and_empty_single_duplicate_points_are_defined() {
-        assert_eq!(calculate_statistics(&[]).leq_db, None);
+        assert_eq!(calculate_statistics(&[], 88).leq_db, None);
         let mut a = measurement(0, 80.0);
         let mut b = measurement(1, 100.0);
         b.device_id = "other".into();
-        let stats = calculate_statistics(&[a.clone(), b]);
+        let stats = calculate_statistics(&[a.clone(), b], 88);
         assert_eq!(stats.red_zone_seconds, 0.0);
         assert_eq!(stats.observed_seconds, 0.0);
         a.level_db = 90.0;
-        assert_eq!(calculate_statistics(&[a.clone(), a]).observed_seconds, 0.0);
-        let stats = calculate_statistics(&[measurement(0, 90.0), measurement(1, 90.0)]);
+        assert_eq!(
+            calculate_statistics(&[a.clone(), a], 88).observed_seconds,
+            0.0
+        );
+        let stats = calculate_statistics(&[measurement(0, 88.0), measurement(1, 88.0)], 88);
         assert_eq!(stats.red_zone_seconds, 1.0);
     }
 
@@ -347,7 +367,7 @@ mod tests {
             measurement(2, 100.0),
             measurement(3, 80.0),
         ];
-        let statistics = calculate_statistics(&measurements);
+        let statistics = calculate_statistics(&measurements, 90);
 
         assert_eq!(statistics.minimum_db, Some(80.0));
         assert_eq!(statistics.maximum_db, Some(100.0));
@@ -364,7 +384,7 @@ mod tests {
             measurement(1, 91.0),
             measurement(30, 91.0),
         ];
-        let statistics = calculate_statistics(&measurements);
+        let statistics = calculate_statistics(&measurements, 88);
 
         assert!((statistics.observed_seconds - 1.0).abs() < 0.001);
         assert!((statistics.red_zone_seconds - 1.0).abs() < 0.001);
