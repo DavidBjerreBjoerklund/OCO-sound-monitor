@@ -63,6 +63,13 @@ pub struct DeviceManager {
 }
 
 impl DeviceManager {
+    pub fn has_connections(&self) -> bool {
+        self.connections
+            .lock()
+            .map(|connections| !connections.is_empty())
+            .unwrap_or(true)
+    }
+
     pub fn connect(
         &self,
         options: ConnectOptions,

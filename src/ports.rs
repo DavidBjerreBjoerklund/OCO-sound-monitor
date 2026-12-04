@@ -47,7 +47,9 @@ mod tests {
     #[test]
     fn recognizes_linux_usb_serial_ports() {
         assert!(is_likely_meter_port("/dev/ttyUSB0"));
+        assert!(is_likely_meter_port("/dev/ttyUSB1"));
         assert!(is_likely_meter_port("/dev/ttyACM0"));
+        assert!(is_likely_meter_port("/dev/ttyACM2"));
     }
 
     #[test]

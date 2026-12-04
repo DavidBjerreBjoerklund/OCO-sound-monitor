@@ -1,4 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   Activity, Archive, Cable, CalendarDays, Check, Circle, Clock3, Download, Eye, EyeOff,
   ChartNoAxesCombined, Flag, FolderOpen, Gauge, HardDrive, Package, Plug, RefreshCw, Search, Square,
@@ -26,6 +28,8 @@ import { meterNeedsAttention } from "./meterHealth";
 const MAX_CHART_POINTS = 540;
 const RED_ZONE_DB = 90;
 const LATE_START_WINDOW_MS = 30 * 60 * 1_000;
+const UPDATE_CHECK_DELAY_MS = 15_000;
+const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1_000;
 
 function localDateValue(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
@@ -140,6 +144,7 @@ function App() {
   const [selectedSession, setSelectedSession] = useState<SessionDetail | null>(null);
   const [archivePath, setArchivePath] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
   const [hideCandidate, setHideCandidate] = useState<Session | null>(null);
   const [hideBusy, setHideBusy] = useState(false);
   const [lateStartPrompt, setLateStartPrompt] = useState<{ point: StartTimePoint; index: number; date: string } | null>(null);
@@ -212,6 +217,51 @@ function App() {
     const timer = window.setInterval(() => setClock(new Date()), 1000);
     return () => window.clearInterval(timer);
   }, [refreshDevices]);
+
+  useEffect(() => {
+    if (!isDesktopRuntime() || activeSession || activeDeviceId || lateStartPrompt || connectionStatus !== "idle") return;
+
+    let cancelled = false;
+    let checking = false;
+    let timeout: number | undefined;
+    let interval: number | undefined;
+    let unlisten: (() => void) | undefined;
+
+    void listen<string>("update-starting", ({ payload }) => {
+      if (!cancelled) {
+        setUpdateInstalling(true);
+        setNotice(`${translate(language, "updateInstalling")} ${payload}`);
+      }
+    }).then((dispose) => {
+      if (cancelled) dispose();
+      else unlisten = dispose;
+    }).catch(() => undefined);
+
+    const check = async () => {
+      if (cancelled || checking) return;
+      checking = true;
+      try {
+        await invoke("check_for_updates");
+      } catch (reason) {
+        if (!cancelled) {
+          setUpdateInstalling(false);
+          setError(`${translate(language, "updateInstallError")}: ${String(reason)}`);
+        }
+      } finally {
+        checking = false;
+      }
+    };
+
+    timeout = window.setTimeout(() => void check(), UPDATE_CHECK_DELAY_MS);
+    interval = window.setInterval(() => void check(), UPDATE_CHECK_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      if (timeout !== undefined) window.clearTimeout(timeout);
+      if (interval !== undefined) window.clearInterval(interval);
+      unlisten?.();
+    };
+  }, [activeDeviceId, activeSession, connectionStatus, language, lateStartPrompt]);
 
   useEffect(() => {
     if (!activeSession) return;
@@ -373,7 +423,7 @@ function App() {
   };
 
   useEffect(() => {
-    if (!settings) return;
+    if (!settings || updateInstalling) return;
     const startTimes = eventTypeStartTimes;
     const today = localDateValue(clock);
     const currentMinutes = clock.getHours() * 60 + clock.getMinutes();
@@ -481,7 +531,7 @@ function App() {
         setError(String(reason));
       }
     })();
-  }, [activeDeviceId, activeSession, clock, devices, engineer, eventType, language, refreshArchive, response, selectedPort, settings, title, weighting]);
+  }, [activeDeviceId, activeSession, clock, devices, engineer, eventType, language, refreshArchive, response, selectedPort, settings, title, updateInstalling, weighting]);
 
   const openArchive = async () => {
     setMode("archive"); await refreshArchive(!selectedSession);
@@ -650,12 +700,12 @@ function App() {
         <label className="field"><span className="field-label-icon"><Users size={14} /> {translate(language, "audioEngineer")}</span><input value={engineer} onChange={(event) => setEngineer(event.target.value)} placeholder={translate(language, "engineerPlaceholder")} disabled={!!activeSession} /></label>
         <div className="session-meta"><span>{translate(language, "start")}</span><strong>{activeSession ? new Date(activeSession.started).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) : "--:--"}</strong></div>
         <div className="session-controls">
-          <button className="session-button" type="button" onClick={() => void toggleSession()}>
+          <button className="session-button" type="button" onClick={() => void toggleSession()} disabled={updateInstalling}>
             {activeSession ? <Square size={16} fill="currentColor" /> : <Circle size={16} fill="currentColor" />}
             {translate(language, activeSession ? "stopSession" : "startSession")}
           </button>
           {activeSession && <div className="next-point-control">
-            <button className="session-button next-point" type="button" onClick={() => void splitSession()} disabled={!nextPoint} aria-label={translate(language, "nextPointAction")} title={translate(language, "nextPointAction")}><Scissors size={16} />{translate(language, "splitAndStartNext")}</button>
+            <button className="session-button next-point" type="button" onClick={() => void splitSession()} disabled={!nextPoint || updateInstalling} aria-label={translate(language, "nextPointAction")} title={translate(language, "nextPointAction")}><Scissors size={16} />{translate(language, "splitAndStartNext")}</button>
             {nextPoint
               ? <p className="next-point-context"><span>{translate(language, "nextRecording")}</span><strong>{nextPointTitle}</strong><time>{nextPoint.point.time}</time></p>
               : <p className="next-point-context unavailable">{translate(language, "noNextPointAvailable")}</p>}
@@ -677,12 +727,12 @@ function App() {
 
       <aside className="device-panel">
         <div className="panel-heading compact"><Cable size={17} /><div><span className="eyebrow">{translate(language, "input")}</span><h2>{translate(language, "device")}</h2></div></div>
-        <div className="port-control"><label className="field grow"><span>{translate(language, "serialPort")}</span><select value={selectedPort} onChange={(event) => setSelectedPort(event.target.value)} disabled={connectionActive}>{devices.length === 0 && <option value="">{translate(language, "noPorts")}</option>}{devices.map((device) => <option key={device.id} value={device.serialPort}>{device.serialPort}</option>)}</select></label><button className="icon-button" type="button" onClick={() => void refreshDevices()} aria-label={translate(language, "reloadPorts")} title={translate(language, "reloadPorts")} disabled={connectionActive}><RefreshCw size={16} /></button></div>
+        <div className="port-control"><label className="field grow"><span>{translate(language, "serialPort")}</span><select value={selectedPort} onChange={(event) => setSelectedPort(event.target.value)} disabled={connectionActive || updateInstalling}>{devices.length === 0 && <option value="">{translate(language, "noPorts")}</option>}{devices.map((device) => <option key={device.id} value={device.serialPort}>{device.serialPort}</option>)}</select></label><button className="icon-button" type="button" onClick={() => void refreshDevices()} aria-label={translate(language, "reloadPorts")} title={translate(language, "reloadPorts")} disabled={connectionActive || updateInstalling}><RefreshCw size={16} /></button></div>
         <fieldset className="control-group" disabled={connectionActive}><legend>{translate(language, "frequencyWeighting")}</legend><div className="segmented four">{(["A", "C", "D", "Z"] as FrequencyWeighting[]).map((value) => <button className={weighting === value ? "active" : ""} type="button" key={value} onClick={() => setWeighting(value)}>{value}</button>)}</div></fieldset>
         <fieldset className="control-group" disabled={connectionActive}><legend>{translate(language, "response")}</legend><div className="segmented">{(["Fast", "Slow"] as TimeWeighting[]).map((value) => <button className={response === value ? "active" : ""} type="button" key={value} onClick={() => setResponse(value)}>{value}</button>)}</div></fieldset>
         <p className="meter-startup-hint">{translate(language, "meterStartupHint")}</p>
         <div className={`connection-state ${reconnecting ? "reconnecting" : ""}`}>{reconnecting ? <RefreshCw className="spin" size={17} /> : connected ? <Wifi size={17} /> : <WifiOff size={17} />}<div><span>{translate(language, "status")}</span><strong>{statusLabel}</strong></div></div>
-        <button className={`connect-button ${connectionActive ? "disconnect" : ""}`} type="button" onClick={() => void (connectionActive ? handleDisconnect() : handleConnect())} disabled={!selectedPort || connectionStatus === "connecting"}>{connectionActive ? <WifiOff size={16} /> : <Plug size={16} />}{connectionActive ? translate(language, "disconnect") : connectionStatus === "connecting" ? translate(language, "connecting") : translate(language, "connect")}</button>
+        <button className={`connect-button ${connectionActive ? "disconnect" : ""}`} type="button" onClick={() => void (connectionActive ? handleDisconnect() : handleConnect())} disabled={!selectedPort || connectionStatus === "connecting" || updateInstalling}>{connectionActive ? <WifiOff size={16} /> : <Plug size={16} />}{connectionActive ? translate(language, "disconnect") : connectionStatus === "connecting" ? translate(language, "connecting") : translate(language, "connect")}</button>
       </aside>
     </main> : mode === "archive" ? <main className="archive-workspace">
       <aside className="archive-list-panel">
@@ -708,7 +758,7 @@ function App() {
         <div className="confirm-dialog-header"><div className="hide-icon late-start-icon"><Clock3 size={18} /></div></div>
         <h2 id="late-start-dialog-title">{translate(language, "lateStartTitle")}</h2>
         <p>{translate(language, "lateStartPromptBefore")} <strong>{lateStartEventTitle}</strong> {translate(language, "lateStartPromptAt")} <time>{lateStartPrompt.point.time}</time> ({formatDate(lateStartPrompt.date, language)}). {translate(language, "lateStartPromptQuestion")}</p>
-        <div className="confirm-dialog-actions"><button className="cancel-button" type="button" onClick={skipLateStart} disabled={lateStartBusy}>{translate(language, "skipLateStart")}</button><button className="late-start-button" type="button" onClick={() => void confirmLateStart()} disabled={lateStartBusy}>{lateStartBusy ? translate(language, "startingRecording") : translate(language, "startRecordingNow")}</button></div>
+        <div className="confirm-dialog-actions"><button className="cancel-button" type="button" onClick={skipLateStart} disabled={lateStartBusy || updateInstalling}>{translate(language, "skipLateStart")}</button><button className="late-start-button" type="button" onClick={() => void confirmLateStart()} disabled={lateStartBusy || updateInstalling}>{lateStartBusy ? translate(language, "startingRecording") : translate(language, "startRecordingNow")}</button></div>
       </section>
     </div>}
     {hideCandidate && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !hideBusy) setHideCandidate(null); }}>

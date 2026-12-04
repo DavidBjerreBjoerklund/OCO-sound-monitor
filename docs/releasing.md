@@ -49,6 +49,29 @@ pre-releases.
 The publish job uses the workflow's `GITHUB_TOKEN`, with `contents: write` for
 this repository. No extra token or public downloads repository is required.
 
+## Fedora automatic updates
+
+Fedora builds use Tauri's signed RPM updater. Create one persistent updater key
+with `npm run tauri signer generate -- -w work/sound-monitor-updater.key`, then
+add the private key contents as the repository Actions secret
+`TAURI_SIGNING_PRIVATE_KEY`. Keep the private key backed up securely and never
+commit or replace it; the matching public key is embedded in the application.
+The release workflow signs the RPM, attaches its signature to the GitHub
+Release, and writes `latest.json` to `main` for the application to check.
+
+An installed copy checks after startup and then every six hours. It waits while
+a session is recording or a meter is connected. Fedora asks the signed-in user
+to authorize installing the RPM, and the app restarts after installation. A
+copy installed before the updater is added needs one manual update to a new
+signed release; later releases can update automatically.
+
+Keep the RPM epoch at 1 for future releases. The older RPMs stored pre-release
+versions with a hyphen, which RPM otherwise sorts above the new tilde format.
+
+The Fedora RPM also installs a udev rule for USB serial adapters. It grants
+device access to the active desktop user through systemd-logind and refreshes
+the permissions for currently attached adapters after installation.
+
 ## Node.js in Actions
 
 Build jobs install Node.js 26 using `actions/setup-node@v7` and request the
