@@ -1,10 +1,10 @@
 {
-  "version": "0.2.0-beta.3",
-  "notes": "Sound Monitor 0.2.0-beta.3",
+  "version": "0.2.0-beta.4",
+  "notes": "Sound Monitor 0.2.0-beta.4",
   "platforms": {
     "linux-x86_64-rpm": {
-      "url": "https://github.com/DavidBjerreBjoerklund/OCO-sound-monitor/releases/download/v0.2.0-beta.3/Sound.Monitor-0.2.0-beta.3-1.x86_64.rpm",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRRGM5OHJtWUlWTkJrUmJQb3ZSM2VmN2tsUHZvNFRXK0tYNzhDdlY0dVZOa080aC95MVZxaEhqUGtINEhaSE5na0pxYlNXU0JlVVhobHN4K29HQWUzT2ppUkJkL1RucVEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MzgwODkzCWZpbGU6U291bmQgTW9uaXRvci0wLjIuMC1iZXRhLjMtMS54ODZfNjQucnBtCXZlcnNpb246MC4yLjAtYmV0YS4zCmUvbXdxbXJmeE9CRGJKMEhGSmg4UlVNeE9leVRxUjkwSDNtalBYVnRwWUNCTDJ6aCtqOWdVUWRkMDhxY3BvTkZIdFhRRjdrK0hXVWhJdWcxNDUwS0FBPT0K"
+      "url": "https://github.com/DavidBjerreBjoerklund/OCO-sound-monitor/releases/download/v0.2.0-beta.4/Sound.Monitor-0.2.0-beta.4-1.x86_64.rpm",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRRGM5OHJtWUlWTkVrRzVZeDFGUTRYRDY3K2kvQ1hzVzZqWlRFdG9UU256Qm5GYWtoQXhJTkxZV1VuK2RyM0JPVjJ6eEdhMGthMVNRelNTd1FEL0ZsRUtrZTc2cHJ4Vnc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MzgzMzg0CWZpbGU6U291bmQgTW9uaXRvci0wLjIuMC1iZXRhLjQtMS54ODZfNjQucnBtCXZlcnNpb246MC4yLjAtYmV0YS40ClhLemc2S1ZieXhrOFAzdW9OcUdMZ0RTY2RNdjQ5Um5hamxucGtXS21MTXZSVTFEQkNRcmdraGhKTkozOWZ4cXc1TUR0b1BJakNCeS9iaWMxWXI2YkFnPT0K"
     }
   }
 }
