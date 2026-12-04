@@ -11,9 +11,13 @@ permissions:
 
 jobs:
   rpm:
-    name: Fedora 44 x64 RPM
+    name: Fedora ${{ matrix.fedora }} x64 RPM
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ['44', '45']
     runs-on: ubuntu-latest
-    container: fedora:44
+    container: fedora:${{ matrix.fedora }}
 
     steps:
       - name: Install build dependencies
@@ -24,6 +28,7 @@ jobs:
             gcc \
             gcc-c++ \
             git \
+            gnupg2 \
             gtk3-devel \
             libappindicator-gtk3-devel \
             librsvg2-devel \
@@ -32,6 +37,7 @@ jobs:
             openssl-devel \
             pkgconf-pkg-config \
             rpm-build \
+            rpm-sign \
             rust \
             systemd-devel \
             systemd-udev \
@@ -67,11 +73,23 @@ jobs:
           test "${#packages[@]}" -eq 1
           rpm -qp --queryformat '%{NAME} %{VERSION} %{ARCH}\n' "${packages[0]}"
           previous_rpm=$(mktemp --suffix=.rpm)
-          trap 'rm -f "$previous_rpm"' EXIT
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d)
+          trap 'rm -f "$previous_rpm"; rm -rf "$GNUPGHOME"' EXIT
           curl --fail --silent --show-error --location \
             "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.2.0-beta.3/Sound.Monitor-0.2.0-beta.3-1.x86_64.rpm" \
             --output "$previous_rpm"
           echo "666f74bb9cbe7131becdd1aadfd0379fa09845bed754f38e076f0cd2a5390ab4  $previous_rpm" | sha256sum --check
+          # Use a disposable key for both test packages, including the old RPM
+          # that shipped before Fedora 45 required a verified package signature.
+          gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key \
+            'Sound Monitor CI <ci@example.invalid>' rsa2048 sign 0
+          fingerprint=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1=="fpr" && !found { print $10; found=1 }')
+          gpg --batch --armor --export "$fingerprint" > "$GNUPGHOME/ci-public.asc"
+          rpmsign --define '_openpgp_sign gpg' --define "_gpg_path $GNUPGHOME" \
+            --addsign --key-id "$fingerprint" "$previous_rpm" "${packages[0]}"
+          rpmkeys --import "$GNUPGHOME/ci-public.asc"
+          rpmkeys --define '_pkgverify_level all' --checksig "$previous_rpm" "${packages[0]}"
           dnf -y install "$previous_rpm"
           rpm -U "${packages[0]}"
           package_format='%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}'
@@ -91,6 +109,6 @@ jobs:
       - name: Upload RPM
         uses: actions/upload-artifact@v7
         with:
-          name: Sound-Monitor-Fedora-x64-RPM
+          name: Sound-Monitor-Fedora-${{ matrix.fedora }}-x64-test-RPM
           path: target/release/bundle/rpm/*.rpm
           if-no-files-found: error

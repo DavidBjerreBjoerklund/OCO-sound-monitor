@@ -57,9 +57,14 @@ jobs:
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_RPM_KEY: ${{ secrets.TAURI_SIGNING_RPM_KEY }}
         run: |
           if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
             echo "Configure the TAURI_SIGNING_PRIVATE_KEY repository secret before publishing updater-enabled releases." >&2
+            exit 1
+          fi
+          if [[ -z "$TAURI_SIGNING_RPM_KEY" ]]; then
+            echo "Configure TAURI_SIGNING_RPM_KEY to sign Fedora packages with OpenPGP." >&2
             exit 1
           fi
           npm run tauri build -- --bundles rpm --config '{"bundle":{"createUpdaterArtifacts":true}}'
@@ -72,6 +77,8 @@ jobs:
         run: |
           set -euo pipefail
           rpm=(target/release/bundle/rpm/*.rpm)
+          rpmkeys --import packaging/fedora/RPM-GPG-KEY-sound-monitor
+          rpmkeys --define '_pkgverify_level all' --checksig "${rpm[0]}"
           pubkey=$(mktemp)
           signature=$(mktemp)
           trap 'rm -f "$pubkey" "$signature"' EXIT
@@ -94,7 +101,38 @@ jobs:
           path: |
             target/release/bundle/rpm/*.rpm
             target/release/bundle/rpm/*.rpm.sig
+            packaging/fedora/RPM-GPG-KEY-sound-monitor
           if-no-files-found: error
+
+  fedora_install:
+    name: Verify release RPM installation on Fedora 45
+    needs: [fedora]
+    runs-on: ubuntu-latest
+    container: fedora:45
+
+    steps:
+      - name: Install verification tools
+        run: dnf install -y findutils gzip systemd-udev tar
+
+      - name: Download the signed release RPM and public key
+        uses: actions/download-artifact@v8
+        with:
+          name: Sound-Monitor-${{ github.ref_name }}-Fedora-x64-RPM
+          path: release-rpm
+
+      - name: Verify and install with package signature checking
+        shell: bash
+        run: |
+          set -euo pipefail
+          rpm="$(find release-rpm -type f -name '*.rpm' -print -quit)"
+          key="$(find release-rpm -type f -name 'RPM-GPG-KEY-sound-monitor' -print -quit)"
+          test -s "$rpm"
+          test -s "$key"
+          rpmkeys --import "$key"
+          rpmkeys --define '_pkgverify_level all' --checksig "$rpm"
+          dnf -y --setopt=localpkg_gpgcheck=1 install "./$rpm"
+          rpm -q sound-monitor
+          udevadm verify /usr/lib/udev/rules.d/70-sound-monitor-serial.rules
 
   windows:
     name: Windows x64 installer
@@ -187,7 +225,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [fedora, windows, macos]
+    needs: [fedora_install, windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
