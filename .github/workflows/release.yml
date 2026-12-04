@@ -32,6 +32,7 @@ jobs:
             librsvg2-devel \
             libxdo-devel \
             make \
+            minisign \
             openssl-devel \
             pkgconf-pkg-config \
             rpm-build \
@@ -53,6 +54,7 @@ jobs:
         run: npm ci
 
       - name: Build signed Fedora RPM
+        shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
@@ -61,6 +63,29 @@ jobs:
             exit 1
           fi
           npm run tauri build -- --bundles rpm --config '{"bundle":{"createUpdaterArtifacts":true}}'
+          packages=(target/release/bundle/rpm/*.rpm)
+          test "${#packages[@]}" -eq 1
+          test -s "${packages[0]}.sig"
+
+      - name: Verify the Fedora update signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          rpm=(target/release/bundle/rpm/*.rpm)
+          pubkey=$(mktemp)
+          signature=$(mktemp)
+          trap 'rm -f "$pubkey" "$signature"' EXIT
+          node -p "require('./src-tauri/tauri.conf.json').plugins.updater.pubkey" | base64 -d > "$pubkey"
+          base64 -d < "${rpm[0]}.sig" > "$signature"
+          minisign -Vm "${rpm[0]}" -p "$pubkey" -x "$signature"
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          test "${GITHUB_REF_NAME}" = "v${version}"
+          awk -F '\t' -v version="$version" '
+            /^trusted comment: / {
+              for (i = 1; i <= NF; i++) if ($i == "version:" version) found = 1
+            }
+            END { exit !found }
+          ' "$signature"
 
       - name: Upload Fedora RPM
         uses: actions/upload-artifact@v7
@@ -222,7 +247,7 @@ jobs:
               "version": sys.argv[1],
               "notes": f"Sound Monitor {sys.argv[1]}",
               "platforms": {
-                  "linux-x86_64": {
+                  "linux-x86_64-rpm": {
                       "url": sys.argv[2],
                       "signature": pathlib.Path(sys.argv[3]).read_text(encoding="utf-8").strip(),
                   }

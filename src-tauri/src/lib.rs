@@ -54,7 +54,10 @@ async fn check_for_updates(
             line.strip_prefix("ID=")
                 .is_some_and(|value| value.trim_matches('"') == "fedora")
         });
-        if !is_fedora {
+        if !is_fedora
+            || tauri::utils::platform::bundle_type()
+                != Some(tauri::utils::config::BundleType::Rpm)
+        {
             return Ok(());
         }
 
