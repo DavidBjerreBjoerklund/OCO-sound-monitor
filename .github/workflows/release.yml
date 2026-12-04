@@ -226,6 +226,7 @@ jobs:
 
       - name: Publish Fedora update manifest on main
         env:
+          GH_TOKEN: ${{ github.token }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
@@ -236,8 +237,9 @@ jobs:
             exit 1
           fi
           version="${GITHUB_REF_NAME#v}"
-          rpm_name="$(basename "$rpm")"
-          download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${rpm_name}"
+          download_url="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" \
+            --jq '.assets | map(select(.name | endswith(".rpm"))) | if length == 1 then .[0].browser_download_url else error("Expected one RPM release asset") end')"
+          curl --fail --silent --show-error --head --location --retry 3 "$download_url" >/dev/null
           python3 - "$version" "$download_url" "${rpm}.sig" <<'PY'
           import json
           import pathlib
